@@ -487,7 +487,7 @@ fall out of the design instead of being bolted on.
 
 - [The Attestari Atlas](https://attestari.github.io/attestari/atlas/) — the whole engine on
   one illustrated page: every write, read and erase, the audit chain you can tamper with in
-  the browser, where it fits, and its sharp edges. Written for 0.0.7.
+  the browser, where it fits, and its sharp edges. Written for 0.0.8.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — the design, end to end.
 - [LEARN.md](LEARN.md) — the same ideas explained from scratch, for newcomers.
 
@@ -521,8 +521,10 @@ docker-compose.yml  Postgres + pgvector
 ## Status
 
 The engine and its differentiators — verifiable deletion, tamper-evident audit,
-bi-temporal provenance, Postgres-native retrieval — are **built and tested** (122
-tests; Postgres p95 ≈ 1 ms).
+bi-temporal provenance, Postgres-native retrieval — are **built and tested**. On
+0.0.8, 520 tests pass with Postgres, and Postgres search p95 is 0.69 ms at 500
+subjects. The last plate of [the Atlas](https://attestari.github.io/attestari/atlas/)
+lists the sharp edges that are still open.
 
 ## License
 

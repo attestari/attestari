@@ -163,8 +163,8 @@ runs on **one Postgres + pgvector container — no graph database required.**
 `forget(subject_id)` ([memory.py](src/attestari/memory.py)):
 
 1. appends a `SubjectForgotten` event;
-2. rebuilds the projections, dropping every episode and fact in that subject's
-   scope (their entire lineage);
+2. drops every episode and fact in that subject's scope (their entire lineage)
+   from the projections, and destroys the subject's data key when a KEK is set;
 3. returns a **`DeletionCertificate`** — subject, counts, a manifest hash, the
    operator, and the timestamp.
 
@@ -212,7 +212,7 @@ verify the history wasn't altered after a subject's content has been destroyed.
 
 ## Surfaces
 
-The same engine is exposed four ways:
+The same engine is exposed six ways:
 
 - **Python facade** — `from attestari import Memory` ([memory.py](src/attestari/memory.py)).
 - **REST API + console** — a FastAPI app ([server.py](src/attestari/server.py)) at
@@ -224,6 +224,18 @@ The same engine is exposed four ways:
   calls (a preview, then a confirmation carrying its manifest hash).
 - **TypeScript SDK** ([clients/ts](clients/ts)) — a thin typed client mirroring
   the `Memory` surface over the REST API.
+- **LangChain** ([clients/langchain](clients/langchain)) — `AttestariRetriever`
+  for chains, and `AttestariChatMessageHistory`, which learns from human turns
+  and maps `clear()` to `forget()`.
+- **CLI** ([cli.py](src/attestari/cli.py)) — `attestari verify [--deep] [--user ID]`
+  re-checks the chain or one subject's erasure, and `attestari evidence` writes
+  the evidence bundle ([evidence.py](src/attestari/evidence.py)). Both exit
+  non-zero on failure, so they can run as scheduled controls.
+
+Separately, `wrap()` ([wrap.py](src/attestari/wrap.py)) puts the engine in front
+of a memory store you already run (Mem0, Zep, or an HTTP service): writes are
+recorded in the chain, searches pass through, and `forget()` deletes downstream,
+reads the subject back, and shreds Attestari's own copy.
 
 ## Scaling — an infinite log at finite cost
 
