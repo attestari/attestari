@@ -51,6 +51,8 @@ export interface AuditReport {
 }
 
 export interface ConflictGroup {
+  /** Whose facts conflict. Absent on servers before 0.0.9. */
+  subject_id?: string | null;
   subject: string;
   predicate: string;
   resolution: string;

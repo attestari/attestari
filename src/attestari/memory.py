@@ -132,6 +132,8 @@ class Memory:
     ) -> list[str]:
         """Ingest a message: store the episode, extract facts, dedup, supersede
         any prior value for the same subject+predicate, append assertions.
+        Dedup and supersession look only at facts recorded under the same
+        `subject_id`.
 
         Raises `ForgottenSubjectError`, writing nothing, if `forget()` has
         erased `subject_id`. If a forget lands while this call is extracting,
@@ -164,7 +166,10 @@ class Memory:
         extracted = list(self.extractor.extract(text, scope))
         asserted: list[str] = []
         with self._write_lock():
-            live_edges = self._project().live_edges()
+            # Only this data subject's facts count: what one person says never
+            # closes, or stands in for, a fact learned from another, even when
+            # both are about the same entity.
+            live_edges = [e for e in self._project().live_edges() if e.subject_id == subject_id]
             latest = {(e.subject, e.predicate): (e.fact_id, e.object) for e in live_edges}
             live_triples = {(e.subject, e.predicate, e.object) for e in live_edges}
             seen: set[tuple[str, str, str]] = set()
@@ -298,23 +303,26 @@ class Memory:
     def conflicts(self, *, subject_id: str | None = None) -> list[dict]:
         """Surface conflicts: single-valued predicates that held >1 distinct value
         over time. Each group shows the value history and how it was resolved
-        (recency). Conflicts are surfaced, not hidden."""
+        (recency). Conflicts are surfaced, not hidden. Values recorded under
+        different `subject_id`s don't conflict: each data subject's facts are
+        their own."""
         proj = self._project()
-        groups: dict[tuple[str, str], list[Edge]] = {}
+        groups: dict[tuple[str | None, str, str], list[Edge]] = {}
         for e in proj.edges.values():
             if subject_id is not None and e.subject_id != subject_id:
                 continue
             if not self.predicates.is_single_valued(e.predicate):
                 continue
-            groups.setdefault((e.subject, e.predicate), []).append(e)
+            groups.setdefault((e.subject_id, e.subject, e.predicate), []).append(e)
 
         out: list[dict] = []
-        for (subject, predicate), edges in groups.items():
+        for (scope_id, subject, predicate), edges in groups.items():
             if len({e.object for e in edges}) < 2:
                 continue  # only one value over time -> no conflict
             edges.sort(key=lambda e: e.valid_from)
             out.append(
                 {
+                    "subject_id": scope_id,
                     "subject": subject,
                     "predicate": predicate,
                     "resolution": "recency",
