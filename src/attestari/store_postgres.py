@@ -74,16 +74,60 @@ def _vec_literal(vec: list[float]) -> str:
     return "[" + ",".join(str(float(x)) for x in vec) + "]"
 
 
+class _Link:
+    """A store's one connection, opened again if it was lost (a database
+    restart, a failover, an idle timeout).
+
+    The call that finds it lost still fails, since it can't tell what the
+    server had done; the next one works. While `pinned` it is never replaced:
+    a write block's earlier statements were lost with the old connection.
+
+    The store, its keyring and the projection backend share this object rather
+    than pointing at each other, so an engine that is dropped without close()
+    gives its connection back at once, not at the next garbage collection."""
+
+    def __init__(self, dsn: str, read_only: bool) -> None:
+        self.dsn = dsn
+        self.read_only = read_only
+        self.pinned = False
+        self._closed = False
+        self._conn = self._connect()
+
+    def _connect(self):
+        try:
+            import psycopg  # imported lazily so the core stays dependency-free
+            from psycopg.rows import dict_row
+        except ImportError as exc:
+            raise ImportError(
+                'the Postgres store needs the postgres extra: pip install "attestari[postgres]"'
+            ) from exc
+
+        conn = psycopg.connect(self.dsn, autocommit=True, row_factory=dict_row)
+        if self.read_only:
+            conn.execute("SET default_transaction_read_only = on")
+        return conn
+
+    @property
+    def conn(self):
+        if self._conn.closed and not self._closed and not self.pinned:
+            self._conn = self._connect()
+        return self._conn
+
+    def close(self) -> None:
+        self._closed = True
+        self._conn.close()
+
+
 class _PostgresKeyring:
     """Keyring adapter over the `keyring` table (wrapped DEKs at rest)."""
 
-    def __init__(self, store: PostgresEventStore) -> None:
-        self._store = store
-        self._lock = store._lock
+    def __init__(self, link: _Link, lock: threading.RLock) -> None:
+        self._link = link
+        self._lock = lock
 
     @property
     def _conn(self):
-        return self._store._conn
+        return self._link.conn
 
     def get(self, subject_id: str) -> bytes | None:
         with self._lock:
@@ -124,9 +168,8 @@ class PostgresEventStore:
         with SELECT on the tables is enough."""
         self.dsn = dsn or os.environ.get("ATTESTARI_DATABASE_URL", _DEFAULT_DSN)
         self.read_only = read_only
+        self._link = _Link(self.dsn, read_only)
         self._write_depth = 0  # see write_lock
-        self._closed = False
-        self._open_conn = self._connect()
         # One connection serves every thread that shares this store (FastAPI
         # runs sync handlers on a thread pool). psycopg does not isolate
         # transaction blocks between threads — another thread's statement would
@@ -138,32 +181,11 @@ class PostgresEventStore:
         self.cipher = cipher or cipher_from_env()
         # Key lifecycle is delegated to the shared KeyManager; only the resting
         # place of the wrapped DEKs (the keyring table) is adapter-specific.
-        self._keys = KeyManager(self.cipher, _PostgresKeyring(self))
-
-    def _connect(self):
-        try:
-            import psycopg  # imported lazily so the core stays dependency-free
-            from psycopg.rows import dict_row
-        except ImportError as exc:
-            raise ImportError(
-                'the Postgres store needs the postgres extra: pip install "attestari[postgres]"'
-            ) from exc
-
-        conn = psycopg.connect(self.dsn, autocommit=True, row_factory=dict_row)
-        if self.read_only:
-            conn.execute("SET default_transaction_read_only = on")
-        return conn
+        self._keys = KeyManager(self.cipher, _PostgresKeyring(self._link, self._lock))
 
     @property
     def _conn(self):
-        """The connection, opened again if the last one was lost (a database
-        restart, a failover, an idle timeout). The call that finds it lost
-        still fails, since it can't tell what the server had done; the next one
-        works. Never replaced inside a write block, whose earlier statements
-        were lost with the old connection."""
-        if self._open_conn.closed and not self._closed and not self._write_depth:
-            self._open_conn = self._connect()
-        return self._open_conn
+        return self._link.conn
 
     # --- crypto-shred key management ------------------------------------ #
 
@@ -290,11 +312,11 @@ class PostgresEventStore:
             self._require_current_schema()
             with self._conn.transaction():
                 self._conn.execute(_LOG_LOCK)
-                self._write_depth = 1
+                self._write_depth, self._link.pinned = 1, True
                 try:
                     yield
                 finally:
-                    self._write_depth = 0
+                    self._write_depth, self._link.pinned = 0, False
 
     def _is_forgotten(self, subject_id: str) -> bool:
         # The tombstone keeps the forgotten subject id in `subject`.
@@ -608,8 +630,7 @@ class PostgresEventStore:
 
     def close(self) -> None:
         with self._lock:
-            self._closed = True
-            self._open_conn.close()
+            self._link.close()
 
 
 class PostgresProjectionBackend:

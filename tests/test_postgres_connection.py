@@ -136,3 +136,26 @@ def test_two_writers_in_one_schema_still_take_turns(tenants: list[str]) -> None:
     writer.join(10)
     first.store.close()
     second.store.close()
+
+
+def test_an_engine_dropped_without_close_gives_its_connection_back(mem: Memory) -> None:
+    import gc
+
+    import psycopg
+
+    other = Memory.postgres(DSN)
+    pid = other.store._conn.info.backend_pid
+    gc.disable()  # a reference cycle would keep it open until a collection
+    try:
+        del other
+        with psycopg.connect(DSN, autocommit=True) as admin:
+            for _ in range(50):
+                row = admin.execute(
+                    "SELECT count(*) FROM pg_stat_activity WHERE pid = %s", (pid,)
+                ).fetchone()
+                if row[0] == 0:
+                    return
+                admin.execute("SELECT pg_sleep(0.05)")
+        pytest.fail("the dropped engine's connection is still open")
+    finally:
+        gc.enable()
