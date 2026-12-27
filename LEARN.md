@@ -89,11 +89,11 @@ These are the things competitors don't have, and they're the reason Attestari ex
 
 ```
 killer/
-├── src/attestari/        ← THE ENGINE (the Python library; 18 files)
+├── src/attestari/        ← THE ENGINE (the Python library)
 ├── clients/ts/        ← TypeScript SDK (use Attestari from JavaScript)
 ├── examples/          ← runnable demos (start here to see it work)
 ├── eval/              ← measurement (tests of quality + speed + benchmarks)
-├── tests/             ← automated tests (36 of them)
+├── tests/             ← automated tests
 ├── src/attestari/db/schema.sql      ← the Postgres database design
 ├── docker-compose.yml ← one command to start Postgres
 ├── *.md               ← docs (README, CONTRIBUTING, this file)
@@ -240,8 +240,8 @@ package's public API.*
 SQL that creates the Postgres tables: `episode` and `fact_event` (the event log),
 `entity`/`edge` (the materialized projection, with `vector(384)` columns for
 pgvector search), `deletion_certificate`, `keyring` (the wrapped keys), and
-`audit_entry` (the hash chain). Plus indexes (including an **HNSW** index that
-makes vector search fast). *Concept: schema = the database's blueprint.*
+`audit_entry` (the hash chain). Plus indexes, including an **HNSW** one for
+vector search (built, though search doesn't use it yet). *Concept: schema = the database's blueprint.*
 
 ### Runnable demos — `examples/`
 
@@ -259,7 +259,7 @@ makes vector search fast). *Concept: schema = the database's blueprint.*
 - **`locomo.py`** — the rough real-world benchmark slice (recall on a real
   conversation dataset).
 
-### Automated tests — `tests/` (79 tests)
+### Automated tests — `tests/`
 
 One file per feature: `test_spike.py` (core loop), `test_postgres.py`,
 `test_server.py`, `test_crypto.py` + `test_crypto_shred.py`, `test_audit.py`,

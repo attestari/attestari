@@ -36,7 +36,7 @@
         },
         {
           "name": "ATTESTARI_DATABASE_URL",
-          "description": "Postgres DSN. Set it to use Postgres + pgvector instead of the default local SQLite file (concurrent access, indexed hybrid search).",
+          "description": "Postgres DSN. Set it to use Postgres + pgvector instead of the default local SQLite file (concurrent access, hybrid search in SQL).",
           "isRequired": false,
           "isSecret": true
         },

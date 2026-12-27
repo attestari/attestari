@@ -7,8 +7,7 @@ engineers who get handed their questions.
 Attestari is an open-source memory layer for AI agents whose distinguishing
 property is that its guarantees are **checkable by you**, not asserted by the
 vendor. There is no Attestari company account to trust: the ledger sits in your
-own database, and the verification commands run against it with read access
-alone.
+own database, and the verification commands only read it.
 
 ## What's in here
 
@@ -30,7 +29,8 @@ attestari evidence --deep --out ./evidence
 This writes `EVIDENCE.md` (a readable transcript) and `evidence.json`
 (machine-readable) containing the audit-chain verification result and head
 hash, an erasure register listing every erasure request re-checked against the
-current ledger, and the deletion certificates the deployment has retained.
+current ledger and how each was done (cryptographic or logical), and the deletion
+certificates the deployment has retained.
 
 The bundle re-derives every claim from the live ledger at generation time — it
 never trusts a previously exported artifact. That is the point: it is evidence

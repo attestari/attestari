@@ -59,7 +59,7 @@ from langchain_core.messages import HumanMessage
 
 history = AttestariChatMessageHistory(mem=Memory(), subject_id="user_42")
 history.add_messages([HumanMessage("Hi, I'm Alice and I live in Toronto.")])
-history.messages          # -> [SystemMessage("Known facts about the user:\n- user lives_in Toronto")]
+history.messages          # -> [SystemMessage("Known facts about the user:\n- user_42 name is Alice\n- user_42 lives in Toronto")]
 history.clear()           # provable deletion (forget) for this subject
 ```
 

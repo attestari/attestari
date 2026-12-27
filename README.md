@@ -9,7 +9,7 @@ user's data can be **provably deleted** with a signed certificate.
 
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue)
 ![python](https://img.shields.io/badge/python-3.11%2B-blue)
-![tests](https://img.shields.io/badge/tests-520%20passing-brightgreen)
+[![ci](https://github.com/attestari/attestari/actions/workflows/ci.yml/badge.svg)](https://github.com/attestari/attestari/actions/workflows/ci.yml)
 ![deps](https://img.shields.io/badge/core-zero%20dependencies-brightgreen)
 
 ```python
@@ -25,7 +25,7 @@ mem.answer("where does the user work", subject_id="alice")    # -> "Globex"  (la
 mem.answer("where did the user live",  subject_id="alice",
            as_of="2022-01-01")                                # -> "Toronto" (time-travel)
 
-cert = mem.forget("alice")   # right-to-be-forgotten -> a signed deletion certificate
+cert = mem.forget("alice")   # right-to-be-forgotten -> a deletion certificate (signed when encryption is on)
 ```
 
 No database, no API key, no model download required to run that — the core engine
@@ -82,7 +82,7 @@ catches any edit, insert, or delete — and the proof survives deletion.
 - **Provable deletion** — `forget(subject_id)` crypto-shreds a user's data and
   returns a signed `DeletionCertificate`; content backups and replicas are
   covered (key storage needs its own backup policy — see
-  [the threat model](docs/the-moat.md)).
+  [the threat model](https://github.com/attestari/attestari/blob/main/docs/the-moat.md)).
 - **Tamper-evident audit** — a hash-linked event chain; `verify_audit()` detects
   any edit/insert/delete, and the proof survives crypto-shred.
 - **Conflict resolution** — single- vs multi-valued predicates; conflicts are
@@ -136,8 +136,11 @@ mem.get_provenance(fact_ids[0])                                     # source epi
 mem.conflicts(subject_id="alice")                                   # surfaced conflicts
 
 # --- govern ------------------------------------------------------------
-report = mem.verify_audit()          # AuditReport — is the hash chain intact?
-cert   = mem.forget("alice")         # DeletionCertificate — provable erasure
+report  = mem.verify_audit()                    # AuditReport — is the hash chain intact?
+preview = mem.forget("alice", dry_run=True)     # what would go; erases nothing
+cert    = mem.forget("alice",                   # DeletionCertificate — provable erasure,
+                     expected_manifest=preview.manifest_hash)  # of just what was previewed
+mem.close()                          # or: with Memory.local() as mem: ...
 ```
 
 | Method | Returns | What it does |
@@ -149,8 +152,9 @@ cert   = mem.forget("alice")         # DeletionCertificate — provable erasure
 | `get_provenance(fact_id)` | `Provenance \| None` | Trace a fact to its source episode + span. |
 | `conflicts(*, subject_id=None)` | `list[dict]` | Conflicts resolved by predicate cardinality. |
 | `resolve_entities(names=None, *, auto=True)` | `ResolutionResult` | Merge duplicate entities (reversible). |
-| `forget(subject_id)` | `DeletionCertificate` | Crypto-shred a subject; return proof. |
-| `verify_audit(deep=False)` | `AuditReport` | Verify the tamper-evident hash chain; `deep=True` also catches silent edits to event content. |
+| `forget(subject_id, *, requested_by=…, dry_run=False, expected_manifest=None)` | `DeletionCertificate` | Crypto-shred a subject; return proof. `dry_run` previews; `expected_manifest` refuses (`ManifestChanged`) if the records changed since. |
+| `verify_audit(deep=False)` | `AuditReport` | Verify the tamper-evident hash chain; `deep=True` also catches silent edits to event content, and needs the KEK if the ledger is encrypted. |
+| `close()` | `None` | Release the file or connection; `with` does it for you. |
 
 ## Run it for real
 
@@ -161,7 +165,7 @@ deep verification, time travel) holds on all three:
 |---|---|---|---|
 | `Memory()` | in-memory | tests, demos, determinism | none |
 | `Memory.local()` | one SQLite file (`~/.attestari/attestari.db`) | a personal agent, MCP, prototypes — durable, single-process | none (stdlib) |
-| `Memory.postgres()` | Postgres + pgvector | production: concurrent access, indexed hybrid search | one container |
+| `Memory.postgres()` | Postgres + pgvector | production: concurrent access, hybrid search in SQL | one container |
 
 **Durable with zero infrastructure** (survives restarts; nothing to install or run):
 
@@ -185,9 +189,30 @@ package** — no clone needed:
 python -m attestari.initdb postgresql://user:pass@host:5432/db   # idempotent
 ```
 ```python
-from attestari import Memory
-mem = Memory.postgres()   # durable; materialized projections + pgvector + full-text search
+from attestari import Memory, default_embedder
+mem = Memory.postgres(embedder=default_embedder())   # pgvector + full-text search
 ```
+
+Pass the embedder: a bare `Memory.postgres()` uses the keyword-level
+`HashEmbedder` even with `[embeddings]` installed. Use the same one in every
+process, since they share the stored vectors. (The REST and MCP servers use
+`default_embedder()`.)
+
+**One ledger per tenant.** Give each tenant a Postgres schema and a key of its
+own. Their chains, data keys and write locks are then separate:
+
+```python
+import base64
+from attestari import EnvelopeCipher, Memory
+
+mem = Memory.postgres(
+    f"{dsn}?options=-csearch_path%3Dtenant_a,public",
+    cipher=EnvelopeCipher(base64.b64decode(tenant_a_kek)),   # instead of ATTESTARI_KEK
+)
+```
+
+`python -m attestari.initdb` creates the tables in that schema; its docstring has
+the commands.
 
 **As a REST API + visual console:**
 ```bash
@@ -235,10 +260,10 @@ meant to erase people; `Memory.forget()` and `POST /v1/forget` are unaffected.
 
 **From TypeScript** — the TS client talks to the REST API, so **start the server
 first** (see above; it defaults to `http://localhost:8000`). Then see
-[`clients/ts`](clients/ts) (`@attestari/client`), a thin typed client mirroring the
+[`clients/ts`](https://github.com/attestari/attestari/tree/main/clients/ts) (`@attestari/client`), a thin typed client mirroring the
 `Memory` surface.
 
-**With LangChain:** see [`clients/langchain`](clients/langchain) (`attestari-langchain`)
+**With LangChain:** see [`clients/langchain`](https://github.com/attestari/attestari/tree/main/clients/langchain) (`attestari-langchain`)
 — a `AttestariRetriever` (recall facts with provenance) and `AttestariChatMessageHistory`
 (drop-in memory for `RunnableWithMessageHistory`) for any chain or agent.
 
@@ -263,9 +288,16 @@ proof survives. With the KEK set, the `DeletionCertificate` is also **signed**
 (HMAC-SHA256 under a KEK-derived key); anyone holding the KEK can verify it
 offline — `verify_certificate(cert, kek)` — and a certificate with any altered
 field fails. Without a KEK, `forget()` is a logical delete and the certificate
-is issued unsigned. **Keep the KEK out of the database and its backups** (env
+is issued unsigned.
+
+Set the KEK before the first write. It protects what is recorded from then on:
+messages from before stay plain text in the log, so forgetting someone who has
+any is a logical delete, with an unsigned certificate. Then keep the KEK safe,
+and keep it the same. Without it the ledger can't be read or added to
+(`EncryptionKeyError`), and there is no command yet to change it for an existing
+ledger. **Keep the KEK out of the database and its backups** (env
 var or a KMS) — storing it next to the data defeats the shred. See the backup
-boundary in [docs/the-moat.md](docs/the-moat.md).
+boundary in [docs/the-moat.md](https://github.com/attestari/attestari/blob/main/docs/the-moat.md).
 
 What `forget()` covers, and what it leaves: it erases the episodes recorded under
 that `subject_id` and the facts extracted from them. A fact about the person that
@@ -300,12 +332,13 @@ the certificate back once from `forget()`, so store it yourself there.
   later read of the log fail with `InvalidTag`, for every subject. To recover,
   delete that subject's row from the `keyring` table. Later releases refuse the
   write instead.
-- **Extraction & embeddings:** set `ANTHROPIC_API_KEY` (extraction auto-upgrades
-  to Claude) and install `[embeddings]` for real semantic vectors.
+- **Extraction & embeddings:** set `ANTHROPIC_API_KEY` and install `[embeddings]`,
+  and the servers use Claude extraction and semantic vectors. In Python, pass
+  `extractor=default_extractor()` and `embedder=default_embedder()`.
 - **Keys:** inject `ATTESTARI_KEK` from a KMS/secrets manager as an env var — never
   bake it into an image or the DB. Back the `keyring` table up on a separate,
-  short-retention policy (or rotate the KEK) so a restored data backup can't
-  resurrect a shredded subject — see [docs/the-moat.md](docs/the-moat.md).
+  short-retention policy, so a restored data backup can't resurrect a shredded
+  subject — see [docs/the-moat.md](https://github.com/attestari/attestari/blob/main/docs/the-moat.md).
 - **Backups:** exclude the derived projection tables (`edge`, `entity`) as well —
   they hold plaintext fact text for retrieval and are fully rebuildable from the
   (ciphertext) event log, so backing them up only weakens the shred. After a
@@ -324,7 +357,7 @@ the certificate back once from `forget()`, so store it yourself there.
 | `GET /v1/search` | Hybrid retrieval (`q`, `subject_id`, `as_of`, `limit`). |
 | `GET /v1/timeline` | Full bi-temporal history for a subject. |
 | `GET /v1/provenance/{fact_id}` | Trace a fact to its source. |
-| `POST /v1/forget/{subject_id}` | Provable deletion → certificate. |
+| `POST /v1/forget/{subject_id}` | Provable deletion → certificate (`dry_run`, `requested_by`, `expected_manifest`; 409 if the records changed since the preview). |
 | `GET /v1/conflicts` | Surfaced conflicts. |
 | `GET /v1/audit/verify` | Verify the audit hash chain. |
 | `GET /v1/graph` | The memory graph (for the console). |
@@ -336,9 +369,9 @@ the certificate back once from `forget()`, so store it yourself there.
 
 | Variable | Effect |
 |---|---|
-| `ATTESTARI_DATABASE_URL` | Postgres DSN; the server/MCP use Postgres instead of local SQLite. |
-| `ATTESTARI_SQLITE_PATH` | Where `Memory.local()`-backed server/MCP keep the SQLite file (default `~/.attestari/attestari.db`). |
-| `ATTESTARI_KEK` | Root key-encryption key; turns on crypto-shred deletion. |
+| `ATTESTARI_DATABASE_URL` | Postgres DSN; the server, MCP and the `attestari` command use Postgres instead of local SQLite. |
+| `ATTESTARI_SQLITE_PATH` | The SQLite file the server, MCP and the `attestari` command use (default `~/.attestari/attestari.db`). `Memory.local()` takes a path instead. |
+| `ATTESTARI_KEK` | Root key-encryption key (base64, 32 bytes); turns on crypto-shred deletion. Set it before the first write and keep it. |
 | `ATTESTARI_MCP_ALLOW_FORGET` | `1` offers the `forget_subject` tool on the MCP server (off by default; two calls when on). |
 | `ATTESTARI_PG_PORT` | Host port for the bundled `docker compose` Postgres (default 5432). |
 | `ATTESTARI_WRAP_UPSTREAM` | Base URL of a memory service to govern; mounts the `/v1/wrap/*` endpoints (unset = no wrap routes). |
@@ -356,11 +389,11 @@ the certificate back once from `forget()`, so store it yourself there.
 | `crypto` | `cryptography` — crypto-shred deletion. |
 | `server` | FastAPI + uvicorn + MCP — the REST server and MCP server. |
 | `anthropic` | The Anthropic SDK — Claude fact extraction. |
-| `dev` | pytest + ruff — tests and linting. |
+| `dev` | pytest, ruff and mypy — tests, linting and types. |
 
 ## Provable deletion + tamper-evident audit, in one demo
 
-![Attestari: a subject is forgotten — the raw row becomes unreadable ciphertext, recall returns nothing, and the tamper-evident audit chain still verifies](docs/deletion-demo.gif)
+![Attestari: a subject is forgotten — the raw row becomes unreadable ciphertext, recall returns nothing, and the tamper-evident audit chain still verifies](https://raw.githubusercontent.com/attestari/attestari/main/docs/deletion-demo.gif)
 
 Don't trust the bullet points — **break the properties and watch them get caught.**
 This runs with no database, no API key, no model download, and is self-verifying
@@ -376,7 +409,7 @@ subject's ciphertext is **provably unrecoverable** while the audit proof survive
 and a corrected fact is queryable in the past without erasing history. (Runs on a
 bare clone; `pip install "attestari[crypto]"` upgrades claim 2 from logical erasure to
 cryptographic crypto-shred.) See
-[docs/the-moat.md](docs/the-moat.md) for the threat model and honest boundaries.
+[docs/the-moat.md](https://github.com/attestari/attestari/blob/main/docs/the-moat.md) for the threat model and honest boundaries.
 
 For the full crypto-shred against a real encrypted Postgres row:
 
@@ -405,7 +438,7 @@ receipt = governed.forget("u1")                           # both stores + proof
 receipt.complete             # True only if BOTH halves succeeded
 receipt.certificate          # Attestari's signed deletion certificate
 receipt.downstream_verified  # True = we read the store back and it was empty
-receipt.downstream_error     # what the wrapped store said, if it refused
+receipt.downstream_error     # what the wrapped store said, if it refused (kept out of the ledger)
 governed.verify_audit(deep=True)                          # the chain still holds
 ```
 
@@ -455,10 +488,10 @@ erasure, the data has to live in Attestari itself.
 ## For auditors and DPOs
 
 The people who have to *answer* for an AI system's memory get their own docs in
-**[auditor/](auditor/)** — a plain-language [one-pager](auditor/dpo-one-pager.md)
+**[auditor/](https://github.com/attestari/attestari/tree/main/auditor)** — a plain-language [one-pager](https://github.com/attestari/attestari/blob/main/auditor/dpo-one-pager.md)
 (what's guaranteed, what isn't, how to check it yourself), an [EU AI Act Art. 12
-mapping](auditor/eu-ai-act-article-12.md), and a [GDPR Art. 17
-note](auditor/gdpr-article-17.md) on cryptographic erasure and the deployment
+mapping](https://github.com/attestari/attestari/blob/main/auditor/eu-ai-act-article-12.md), and a [GDPR Art. 17
+note](https://github.com/attestari/attestari/blob/main/auditor/gdpr-article-17.md) on cryptographic erasure and the deployment
 policies it depends on.
 
 Any deployment can produce a dated snapshot of its own verifiable state:
@@ -470,13 +503,21 @@ attestari evidence --deep --out ./evidence   # EVIDENCE.md + evidence.json
 The bundle carries the audit-chain result and head hash, an erasure register
 with every request re-checked against the current ledger, and the retained
 deletion certificates. Every claim is **re-derived from the live ledger** when
-the bundle is generated — it's evidence because you can regenerate it, with read
-access and no cooperation from whoever runs the system.
+the bundle is generated — it's evidence because you can regenerate it.
 
 ```bash
-attestari verify --deep          # re-check the chain, re-hashing content
-attestari verify --user u_123    # confirm one subject's erasure; non-zero exit if not
+attestari verify                 # re-check the chain
+attestari verify --deep          # and re-hash the stored content
+attestari verify --user u_123    # and confirm one subject's erasure
+attestari verify --head 9f2c…    # and that a head hash you recorded is still in the history
 ```
+
+They open the ledger read-only, and find it the way the servers do:
+`ATTESTARI_DATABASE_URL`, else `ATTESTARI_SQLITE_PATH`, else
+`~/.attestari/attestari.db`. Read access to the database is enough, except that
+`--deep` on an encrypted ledger and the check of certificate signatures also need
+`ATTESTARI_KEK`. Exit codes: 0 everything holds, 1 a check failed, 2 it couldn't
+be checked.
 
 ## How it works
 
@@ -488,8 +529,8 @@ fall out of the design instead of being bolted on.
 - [The Attestari Atlas](https://attestari.github.io/attestari/atlas/) — the whole engine on
   one illustrated page: every write, read and erase, the audit chain you can tamper with in
   the browser, where it fits, and its sharp edges. Written for 0.0.8.
-- [ARCHITECTURE.md](ARCHITECTURE.md) — the design, end to end.
-- [LEARN.md](LEARN.md) — the same ideas explained from scratch, for newcomers.
+- [ARCHITECTURE.md](https://github.com/attestari/attestari/blob/main/ARCHITECTURE.md) — the design, end to end.
+- [LEARN.md](https://github.com/attestari/attestari/blob/main/LEARN.md) — the same ideas explained from scratch, for newcomers.
 
 ## Project layout
 
@@ -512,18 +553,20 @@ docker-compose.yml  Postgres + pgvector
 
 ## Docs & contributing
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — the design
-- [auditor/](auditor/) — for DPOs, compliance, and internal audit
-- [LEARN.md](LEARN.md) — how Attestari works, from scratch
-- [CONTRIBUTING.md](CONTRIBUTING.md) — dev setup, good first issues
-- [SECURITY.md](SECURITY.md) — reporting vulnerabilities
+- [ARCHITECTURE.md](https://github.com/attestari/attestari/blob/main/ARCHITECTURE.md) — the design
+- [auditor/](https://github.com/attestari/attestari/tree/main/auditor) — for DPOs, compliance, and internal audit
+- [LEARN.md](https://github.com/attestari/attestari/blob/main/LEARN.md) — how Attestari works, from scratch
+- [CONTRIBUTING.md](https://github.com/attestari/attestari/blob/main/CONTRIBUTING.md) — dev setup, good first issues
+- [CHANGELOG.md](https://github.com/attestari/attestari/blob/main/CHANGELOG.md) — what changed, and what to do when upgrading
+- [SECURITY.md](https://github.com/attestari/attestari/blob/main/SECURITY.md) — reporting vulnerabilities
 
 ## Status
 
 The engine and its differentiators — verifiable deletion, tamper-evident audit,
-bi-temporal provenance, Postgres-native retrieval — are **built and tested**. On
-0.0.8, 520 tests pass with Postgres, and Postgres search p95 is 0.69 ms at 500
-subjects. The last plate of [the Atlas](https://attestari.github.io/attestari/atlas/)
+bi-temporal provenance, Postgres-native retrieval — are **built and tested**. CI
+runs the suite on Python 3.11 to 3.14 with Postgres. On 0.0.8, Postgres search
+p95 was 0.69 ms at 500 subjects; it scans every stored fact, so it grows with the
+size of the ledger. The last plate of [the Atlas](https://attestari.github.io/attestari/atlas/)
 lists the sharp edges that are still open.
 
 ## License

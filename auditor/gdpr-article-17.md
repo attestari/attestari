@@ -42,7 +42,8 @@ attestari verify --user u_123     # non-zero exit if the claim doesn't hold
 ```
 
 This checks the ledger as it stands *now*: that a forget is on record for that
-subject and that no live data remains for them. It is a re-derivation, not a
+subject, that no live data remains for them, and that their key is gone. It says
+if any of their messages are still in the log as plain text. It is a re-derivation, not a
 lookup of something we wrote down earlier.
 
 ## The honest regulatory position
@@ -75,12 +76,13 @@ Cryptographic erasure is only as good as the key handling around it. Three
 exceptions need an explicit policy; none of them can be decided by the library.
 
 **1. The key store.** A backup taken before the shred contains the subject's
-wrapped DEK. Restoring it while the KEK still lives resurrects the data. Choose
-one: exclude the `keyring` table from ordinary backups (the standard
-crypto-shred deployment pattern, with separate short-retention key backups);
-rotate the KEK on a schedule and destroy old versions (bounding resurrection to
-the rotation window); or hold the KEK in a KMS with enforced key-version
-destruction.
+wrapped DEK. Restoring it while the KEK still lives resurrects the data. So
+exclude the `keyring` table from ordinary backups, and back it up separately with
+a short retention (the standard crypto-shred deployment pattern). Rotating the
+KEK and destroying old versions would bound resurrection as well, but Attestari
+can't re-wrap an existing ledger's keys yet. The live database also keeps a
+deleted key for a while, in dead rows and the write-ahead log: see
+[the threat model](../docs/the-moat.md).
 
 **2. The projection tables.** Retrieval needs plaintext — you cannot full-text
 search ciphertext — so the derived `edge` and `entity` tables hold fact text and
@@ -92,8 +94,10 @@ They are fully rebuildable from the log, so exclude them from backups entirely.
 **3. Encryption must actually be on.** With no KEK configured, `forget()` is a
 logical delete: content is dropped from all reads and a certificate is still
 issued, but nothing is cryptographically shredded, and the certificate is left
-**unsigned** by design. Verify which mode production is in before relying on the
-erasure claim.
+**unsigned** by design. A KEK set later doesn't reach back: messages recorded
+before it stay plain text, and erasing a person who has any is logical too. The
+evidence bundle gives the method of each erasure; check it before relying on the
+claim.
 
 These are properties of every crypto-shred system that also has to be
 searchable, not Attestari quirks. They are documented here rather than left for
@@ -132,4 +136,5 @@ Erasure is one-way. `forget(dry_run=True)` computes and returns the certificate
 that *would* be issued — same subject, counts, and manifest hash — while
 destroying nothing, so the blast radius can be confirmed first. The preview is
 deliberately left unsigned, so a dry run can never be mistaken for, or verify
-as, a real deletion proof.
+as, a real deletion proof. Pass its `manifest_hash` back as `expected_manifest`
+and the erasure goes ahead only if the records are still the ones reviewed.

@@ -638,10 +638,11 @@ class PostgresProjectionBackend:
 
     Keeps the `entity`/`edge` projection tables in step with the durable event
     log and serves hybrid retrieval in SQL: pgvector cosine similarity +
-    Postgres full-text ranking + a bi-temporal `as_of` filter. This is what
-    lights up the HNSW index in src/attestari/db/schema.sql. `project()` serves
-    timeline/supersession from the in-process projection (see ProjectionCache);
-    only `search()` reads the materialised tables.
+    Postgres full-text ranking + a bi-temporal `as_of` filter. The blend is
+    scored for every fact that passes the filter, so a search reads the whole
+    `edge` table and not its HNSW index. `project()` serves timeline/supersession
+    from the in-process projection (see ProjectionCache); only `search()` reads
+    the materialised tables.
 
     A write updates only the rows its events touched, in the write's own
     transaction, so the tables and the log commit together. `projection_state`

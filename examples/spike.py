@@ -76,7 +76,6 @@ def main() -> int:
 
     rule("5. Entity resolution — merge an alias into the subject")
     mem.merge_entities(canonical_id=SUBJECT, alias_id="the founder", evidence="same person")
-    aliases = mem.search("where does the user live", subject_id=SUBJECT)  # force a project
     entity = mem._project().entities.get(SUBJECT)
     print(f"   {SUBJECT} aliases -> {sorted(entity.aliases) if entity else []}")
 
@@ -98,7 +97,6 @@ def main() -> int:
         assert entity is not None and "the founder" in entity.aliases, "alias merge failed"
         assert cert.facts_deleted >= 3, f"expected >=3 facts deleted, got {cert.facts_deleted}"
         assert after is None, f"subject should have no memories after forget, got {after!r}"
-        assert not aliases or True  # search ran without error
         print("   ✅ all invariants hold — the architecture loop is sound")
     else:
         print("\n(anthropic mode: extraction is model-driven; invariants not asserted)")

@@ -16,7 +16,7 @@ Two pieces, both built on the stable `langchain-core` primitives:
     from attestari_langchain import AttestariRetriever
 
     mem = Memory()                       # or Memory.postgres() for durable storage
-    mem.add("Alice lives in Toronto.", subject_id="user_42")
+    mem.add("Hi, I'm Alice. I live in Toronto.", subject_id="user_42")
     retriever = AttestariRetriever(mem=mem, subject_id="user_42")
     retriever.invoke("where does the user live?")   # -> [Document("user lives_in Toronto", ...)]
 """

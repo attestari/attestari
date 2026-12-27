@@ -23,8 +23,9 @@ detection," "PII leaks across subjects").
 - **Audit chain** (`audit.py`) — any way to alter history without
   `verify_audit()` detecting it.
 - **Subject isolation** — any cross-subject data leak in retrieval or projection.
-- **Key handling** — the KEK is read from `ATTESTARI_KEK`; production should use a
-  KMS (planned). Reports about key exposure are welcome.
+- **Key handling** — the KEK is read from `ATTESTARI_KEK`; inject it from a secrets
+  manager. Using a KMS key directly, and rotating the KEK, are planned. Reports
+  about key exposure are welcome.
 
 ## Scope notes
 
@@ -35,7 +36,6 @@ detection," "PII leaks across subjects").
   hardening.
 - Crypto-shred makes every backed-up copy of the *content* unrecoverable, but a
   backup of the `keyring` table taken before a shred can restore the wrapped
-  key. Deployments must exclude the keyring from ordinary backups, rotate the
-  KEK, or hold it in a KMS — see the threat model in
-  [docs/the-moat.md](docs/the-moat.md). This is inherent to crypto-shred, not a
+  key. Deployments must exclude the keyring from ordinary backups — see the
+  threat model in [docs/the-moat.md](docs/the-moat.md). This is inherent to crypto-shred, not a
   vulnerability, but reports on the key lifecycle are very welcome.

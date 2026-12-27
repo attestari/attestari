@@ -69,4 +69,5 @@ plainly to whoever sets that policy:
 - Tamper-*evidence* is not tamper-*proofing*: it makes alteration detectable,
   not impossible. An operator with full control can still discard the entire
   ledger. Recording the head hash externally on a schedule is what makes that
-  detectable too, and it is a manual step today.
+  detectable too (`attestari verify --head <hash>` checks a recorded one), and
+  recording it is a manual step today.

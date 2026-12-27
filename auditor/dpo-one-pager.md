@@ -43,21 +43,29 @@ cooperation — there is no vendor in the loop. With read access to the
 deployment's database:
 
 ```bash
-pip install attestari
+pip install "attestari[postgres,crypto]"
+export ATTESTARI_DATABASE_URL=...   # or ATTESTARI_SQLITE_PATH=/path/to/ledger.db
 
-attestari verify --deep        # re-check the whole chain, re-hashing content
-attestari verify --user u_123  # confirm one person's data is provably erased
+attestari verify               # re-check the whole chain
+attestari verify --user u_123  # and confirm one person's data is provably erased
+attestari verify --deep        # and re-hash the stored content
 attestari evidence --deep      # produce a dated evidence bundle
 ```
 
-`verify` exits non-zero if anything fails, so it can run as a scheduled control
-rather than a manual exercise. `evidence` writes `EVIDENCE.md` and
+The commands open the ledger read-only. On an encrypted ledger, `--deep` and the
+check of certificate signatures also need the root key (`ATTESTARI_KEK`), so have
+the engineering team run those with you.
+
+`verify` exits 0 if everything holds, 1 if a check fails and 2 if it could not be
+made, so it can run as a scheduled control rather than a manual exercise. `evidence` writes `EVIDENCE.md` and
 `evidence.json` — see [README.md](README.md).
 
 **The head hash is your anchor.** Verification prints a single hash committing
 to the entire history. Record it somewhere outside the system (a ticket, an
-email to yourself, a timestamping service). If the history is ever rewritten,
-the head hash at your next check will not match the one you recorded.
+email to yourself, a timestamping service). It changes with every new record, so
+a different hash next time is normal. What you check is that the one you wrote
+down is still part of the history: `attestari verify --head <hash>` fails if
+anything recorded before it was rewritten.
 
 ---
 
@@ -72,11 +80,12 @@ A control you misunderstand is worse than one you don't have.
 
 - **Erasure depends on key-storage policy.** A database backup taken *before* an
   erasure also contains that person's wrapped key. Restoring it while the root
-  key still exists would bring the data back. Deployments must therefore do one
-  of: exclude the `keyring` table from ordinary backups, rotate the root key on a
-  schedule and destroy old versions, or hold the root key in a KMS with enforced
-  version destruction. **This is a deployment policy question, not something the
-  software can decide for you** — ask the engineering team which one is in place.
+  key still exists would bring the data back. Deployments must therefore exclude
+  the `keyring` table from ordinary backups, and keep its own backups for a short
+  time only. (Rotating the root key would limit this too, but Attestari can't do
+  that for an existing ledger yet.) **This is a deployment policy question, not
+  something the software can decide for you** — ask the engineering team what is
+  in place.
 
 - **Search indexes hold readable text.** To make memory searchable, derived
   tables (`edge`, `entity`) hold fact text in the clear. An erasure deletes the
@@ -90,8 +99,9 @@ A control you misunderstand is worse than one you don't have.
   reads and still issues a certificate, but nothing is cryptographically
   shredded — and the certificate is deliberately left **unsigned**, because
   there is no root key to anchor a signature to. An unsigned certificate is a
-  signal, not an oversight: it means this deployment is in logical-delete mode.
-  Confirm which mode you are in before relying on the erasure claim.
+  signal, not an oversight: it means the erasure was a logical delete. The same
+  happens for a person with messages recorded before the root key was set. The
+  evidence bundle says for each erasure whether it was cryptographic or logical.
 
 - **The chain proves internal consistency, not external truth.** It proves the
   history has not been altered since it was written. It cannot prove that what
@@ -110,7 +120,7 @@ A control you misunderstand is worse than one you don't have.
 1. Is `ATTESTARI_KEK` set in production — i.e. are we in cryptographic-erasure
    mode or logical-delete mode?
 2. Where does the root key live, and who can access it?
-3. Which key-backup policy did we choose (exclude / rotate / KMS destruction)?
-4. Are `keyring`, `edge`, and `entity` excluded from database backups?
+3. Is `keyring` backed up separately, and how long are those backups kept?
+4. Are `keyring`, `edge`, and `entity` excluded from ordinary database backups?
 5. Is `attestari verify --deep` running on a schedule, and who sees a failure?
 6. Where do we record the head hash externally, and how often?

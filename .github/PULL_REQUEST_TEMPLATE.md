@@ -17,9 +17,9 @@ Closes #
 
 - [ ] `python -m pytest -q` passes.
 - [ ] `python examples/spike.py` still passes (the zero-dependency guarantee holds — the core engine requires no Postgres, LLM, or model download).
-- [ ] `ruff check` and `ruff format` are clean.
+- [ ] `ruff check .` and `mypy` are clean.
 - [ ] New behaviour is covered by tests.
-- [ ] Docs updated if the public API, config, or architecture changed.
+- [ ] Docs and `CHANGELOG.md` updated if the public API, config, or architecture changed.
 
 ## Notes for reviewers
 

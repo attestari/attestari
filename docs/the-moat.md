@@ -50,11 +50,13 @@ which changes the head hash.
 
 **Honest boundary.** A full rewrite of the *whole* chain is internally
 self-consistent. Detecting *that* requires anchoring the head hash somewhere the
-operator can't rewrite (a periodic notarization / external witness). Attestari gives
-you a stable head hash to anchor; publishing it is a deployment step, not
-automatic. Also: `deep=True` checks content that is *present* — a sanctioned
-crypto-shred (below) removes content by design, so the default chain-only verify
-is what attests a shredded log.
+operator can't rewrite (a periodic notarization / external witness). The head
+changes with every write, so don't compare it with the latest one: `attestari
+verify --head <recorded hash>` checks that the recorded one is still an entry of
+the chain, which a rewrite of anything before it makes impossible. Publishing it
+is a deployment step, not automatic. Also: `deep=True` checks content that is
+*present*. It skips what a recorded erasure (below) destroyed, and those entries
+are attested by the chain alone. On an encrypted ledger it needs the KEK.
 
 ---
 
@@ -94,17 +96,23 @@ destroyed and the cipher is sound," not "the bytes were physically overwritten o
 every replica." For the **event log** — the source of truth — that's exactly what
 makes it work across backups and replicas you don't control: every copy of the
 log is ciphertext, so destroying the key kills them all at once, no scrubbing
-required. Two stores are the exceptions, and both get the same treatment:
+required. The exceptions are where the keys and the readable copies are:
 
 - **The key store.** A database backup taken *before* the shred also contains
   the subject's wrapped DEK, and restoring it while the KEK still lives would
   bring the key — and therefore the data — back. So key storage needs its own
-  policy, any one of: **exclude the `keyring` table from ordinary backups**
-  (a separate, short-retention key backup is the standard crypto-shred
-  deployment pattern); **rotate the KEK on a schedule and destroy old versions**
-  (old backups then hold DEKs wrapped under a dead KEK, bounding resurrection to
-  the rotation window); or **hold the KEK in a KMS with enforced key-version
-  destruction**.
+  policy: **exclude the `keyring` table from ordinary backups**, and back it up
+  separately with a short retention (without any copy of it, a restored log can't
+  be read). Rotating the KEK and destroying the old version would bound
+  resurrection too, but Attestari has no command to re-wrap the keys yet, and a
+  ledger can't be read under a different KEK.
+- **What the database keeps of a deleted key.** On Postgres, the wrapped DEK that
+  `forget()` deletes stays in the table's dead rows until a vacuum, and in the
+  write-ahead log (and any archive of it) until that is recycled. It is useless
+  without the KEK. Run `VACUUM keyring` after an erasure if that window matters,
+  and give WAL archives the same retention as the keyring's backups. SQLite
+  overwrites the key and empties its log as part of `forget()`; a file with
+  erasures made by 0.0.8 or earlier needs one `VACUUM`.
 - **The projection tables** (`edge`, `entity` on the Postgres tier). Retrieval
   needs plaintext — you can't full-text-search ciphertext — so the *derived*
   read model holds fact text (and its embeddings) in the clear. `forget()`
@@ -131,7 +139,9 @@ demo does) or set `ATTESTARI_KEK`; this works with **either** the in-memory or
 the Postgres store, so the demo proves it end-to-end with no database. With no
 cipher (the zero-dependency default), `forget()` is a logical delete plus
 certificate — the content is dropped from all reads but not cryptographically
-shredded.
+shredded. The same goes for anyone with messages recorded before the KEK was
+set: those stay plain text in the log, the certificate is unsigned, and the
+evidence bundle calls the erasure *logical*.
 
 ---
 

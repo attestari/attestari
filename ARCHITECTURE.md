@@ -100,11 +100,16 @@ only breaks ties.
 
 Hybrid, with time built in ([retrieve.py](src/attestari/retrieve.py)):
 
-1. **semantic** — cosine similarity over fact embeddings (pgvector HNSW on Postgres);
+1. **semantic** — cosine similarity over fact embeddings (pgvector on Postgres);
 2. **keyword** — lexical token overlap (Postgres full-text ranking on the durable path);
 3. **temporal filter** — restrict to facts valid at the requested `as_of` instant.
 
 Graph expansion (pulling in neighbours of matched entities) is not implemented yet.
+
+On Postgres the two scores are blended for every fact that passes the filter, and
+the best are returned. That is exact, and matches the in-memory order, but it
+scans the `edge` table: the time grows with the whole ledger, not with one
+subject's facts, and the HNSW and trigram indexes aren't used.
 
 The channel weights follow the embedder: with the zero-dependency hash embedder
 retrieval stays keyword-led; a real embedding model (declared via the port's
@@ -137,7 +142,6 @@ The read/query side sits behind a **`ProjectionBackend`** port
   — a durable **`PostgresEventStore`** plus **materialised** `entity`/`edge`
   projection tables (rebuildable from the log), with **hybrid retrieval evaluated
   in SQL**: pgvector cosine + Postgres full-text + the bi-temporal `as_of` filter.
-  This lights up the HNSW index defined in [src/attestari/db/schema.sql](src/attestari/db/schema.sql).
   A write updates only the rows its events touched, in the same transaction as
   the events. `projection_state` records the audit entry the tables reflect; if
   that row is missing or its hash isn't on the chain, the tables are rebuilt.
@@ -184,7 +188,10 @@ certificate remain. This resolves the usual tension between event sourcing ("nev
 delete") and erasure ("delete on request"). Opt in via the `ATTESTARI_KEK`
 environment variable. A write reads the subject's wrapped key from the keyring
 inside its own transaction, not from a per-process cache, so a key that a
-rolled-back write minted, or that another worker shredded, is never reused.
+rolled-back write minted, or that another worker shredded, is never reused. A
+ledger that is encrypted refuses writes from a process without the KEK
+(`EncryptionKeyError`), so plain text never joins it by accident. Messages
+recorded before the KEK was set stay as they were.
 
 ## Tamper-evident audit chain
 
@@ -227,10 +234,11 @@ The same engine is exposed six ways:
 - **LangChain** ([clients/langchain](clients/langchain)) — `AttestariRetriever`
   for chains, and `AttestariChatMessageHistory`, which learns from human turns
   and maps `clear()` to `forget()`.
-- **CLI** ([cli.py](src/attestari/cli.py)) — `attestari verify [--deep] [--user ID]`
-  re-checks the chain or one subject's erasure, and `attestari evidence` writes
-  the evidence bundle ([evidence.py](src/attestari/evidence.py)). Both exit
-  non-zero on failure, so they can run as scheduled controls.
+- **CLI** ([cli.py](src/attestari/cli.py)) — `attestari verify [--deep] [--user ID]
+  [--head HASH]` re-checks the chain, one subject's erasure, or a head hash
+  recorded earlier, and `attestari evidence` writes the evidence bundle
+  ([evidence.py](src/attestari/evidence.py)). Both open the ledger read-only and
+  exit non-zero on failure, so they can run as scheduled controls.
 
 Separately, `wrap()` ([wrap.py](src/attestari/wrap.py)) puts the engine in front
 of a memory store you already run (Mem0, Zep, or an HTTP service): writes are
