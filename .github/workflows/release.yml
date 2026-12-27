@@ -134,4 +134,4 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$COMMIT"
           npm ci --ignore-scripts
-          npm publish
+          npm publish --loglevel verbose  # or npm hides why it refused the publisher
