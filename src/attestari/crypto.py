@@ -30,7 +30,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Protocol
 
-from .events import EpisodeIngested, Event, FactAsserted
+from .events import EpisodeIngested, Event, FactAsserted, SubjectForgotten
 from .records import DeletionCertificate
 
 _NONCE = 12  # AES-GCM nonce length
@@ -65,6 +65,13 @@ def stored_in_clear(content_hash: str, payload: str) -> bool:
     if content_hash.startswith(COMMIT_PREFIX):
         return False
     return hashlib.sha256(payload.encode()).hexdigest() == content_hash
+
+
+def _sealed(event: Event) -> bool:
+    """Is this event's content, as stored, ciphertext with a keyed commitment?"""
+    if isinstance(event, EpisodeIngested):
+        return event.content_hash.startswith(COMMIT_PREFIX)
+    return isinstance(event, FactAsserted) and event.object_hash is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,14 +310,19 @@ class KeyManager:
         keys = self.keyring.all()
         return {s: AtRest(sealed=sealed[s], clear=clear[s], key=s in keys) for s in subject_ids}
 
-    def open(self, events: list[Event]) -> list[Event]:
+    def open(self, events: list[Event], *, audit: bool = False) -> list[Event]:
         """`events` as a reader sees them: episode payloads and fact objects
         decrypted, and those whose subject's key is gone (erased) left out.
 
         Messages recorded before the KEK was set are plain text in the log.
-        They, and the facts extracted from them, are read as they are."""
+        They, and the facts extracted from them, are read as they are.
+
+        Content that was altered no longer decrypts, which raises. With
+        `audit=True` it is returned as stored instead, so that verification can
+        report where it is. Without a KEK, `audit=True` also leaves out sealed
+        content, as it is left out when the KEK is set and its key is gone."""
         if not self.cipher.enabled:
-            return list(events)
+            return [ev for ev in events if not (audit and _sealed(ev))]
         clear = {
             ev.episode_id
             for ev in events
@@ -337,15 +349,27 @@ class KeyManager:
                 dek = deks.get(ev.scope.subject_id)
                 if dek is None:
                     continue  # DEK destroyed -> subject erased: episode is unreadable
-                out.append(dataclasses.replace(ev, payload=self.cipher.decrypt(dek, ev.payload)))
+                out.append(dataclasses.replace(ev, payload=self._decrypt(dek, ev.payload, audit)))
             elif isinstance(ev, FactAsserted) and ev.scope.subject_id:
                 dek = deks.get(ev.scope.subject_id)
                 if dek is None:
                     continue  # source subject erased -> the fact is erased too
-                out.append(dataclasses.replace(ev, object=self.cipher.decrypt(dek, ev.object)))
+                out.append(dataclasses.replace(ev, object=self._decrypt(dek, ev.object, audit)))
             else:
                 out.append(ev)
         return out
+
+    def _decrypt(self, dek: bytes, token: str, audit: bool) -> str:
+        try:
+            return self.cipher.decrypt(dek, token)
+        except Exception as exc:
+            if audit:
+                return token  # it won't match its commitment: see audit.verify
+            exc.add_note(
+                "stored content doesn't decrypt under its subject's key, so it was "
+                "altered after it was written; `attestari verify --deep` reports where"
+            )
+            raise
 
     def shred(self, subject_id: str) -> None:
         """Destroy the subject's DEK — their ciphertext becomes unrecoverable."""
@@ -395,6 +419,24 @@ class KeyManager:
             stored = dataclasses.replace(committed, object=self.cipher.encrypt(dek, event.object))
             return committed, stored
         return event, event
+
+    def erased_refs(self, stored: list[Event]) -> set[str]:
+        """Ids of episodes/facts whose content was **sanctioned-erased**: the
+        subject's DEK is destroyed AND a `SubjectForgotten` tombstone is on the
+        log. Deep audit verification skips exactly these entries; a destroyed
+        key with no tombstone is deliberately NOT included, so a rogue key
+        deletion fails verification instead of hiding."""
+        tombstoned = {ev.subject_id for ev in stored if isinstance(ev, SubjectForgotten)}
+        gone = tombstoned - set(self.keyring.all())
+        out: set[str] = set()
+        for ev in stored:
+            if not self.cipher.enabled and not _sealed(ev):
+                continue  # a logical delete: the content is still there to check
+            if isinstance(ev, EpisodeIngested) and ev.scope.subject_id in gone:
+                out.add(ev.episode_id)
+            elif isinstance(ev, FactAsserted) and ev.scope.subject_id in gone:
+                out.add(ev.fact_id)
+        return out
 
     def reset_cache(self) -> None:
         """Drop the unwrapped-DEK memo (e.g. after a test truncate)."""

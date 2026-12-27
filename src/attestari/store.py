@@ -91,7 +91,9 @@ class EventStore(Protocol):
     `at_rest(subject_ids)` and `key_missing()` describe the log as stored, for
     signing certificates and for evidence: whether a subject's messages are
     encrypted, whether their data key remains, and whether the ledger was
-    opened without the KEK it needs."""
+    opened without the KEK it needs. `audit_events()` is `events()` for deep
+    verification: altered content that no longer decrypts is returned as
+    stored, where `events()` raises."""
 
     def append(self, event: Event) -> None: ...
 
@@ -154,24 +156,15 @@ class InMemoryEventStore:
             return self._keys.at_rest(subject_ids, self._log)
 
     def erased_refs(self) -> set[str]:
-        """Ids of episodes/facts whose content was **sanctioned-erased**: the
-        subject's DEK is destroyed AND a `SubjectForgotten` tombstone is on the
-        log. Deep audit verification skips exactly these entries; a destroyed
-        key with no tombstone is deliberately NOT included, so a rogue key
-        deletion fails verification instead of hiding."""
-        if not self.cipher.enabled:
-            return set()
+        """Ids of episodes/facts erased by a `forget()` (see `KeyManager`)."""
         with self._lock:
-            log = list(self._log)
-            tombstoned = {ev.subject_id for ev in log if isinstance(ev, SubjectForgotten)}
-            gone = {sid for sid in tombstoned if sid not in self._keyring}
-        out: set[str] = set()
-        for ev in log:
-            if isinstance(ev, EpisodeIngested) and ev.scope.subject_id in gone:
-                out.add(ev.episode_id)
-            elif isinstance(ev, FactAsserted) and ev.scope.subject_id in gone:
-                out.add(ev.fact_id)
-        return out
+            return self._keys.erased_refs(self._log)
+
+    def audit_events(self) -> list[Event]:
+        """`events()` for deep verification: altered content is returned as
+        stored, so the check can report where it is instead of failing to read."""
+        with self._lock:
+            return self._keys.open(self._log, audit=True)
 
     # --- write path ----------------------------------------------------- #
 

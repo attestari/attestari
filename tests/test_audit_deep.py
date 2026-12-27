@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import hashlib
+import json
 import os
+import uuid
 
 import pytest
 
 from attestari import Memory
-from attestari.events import EpisodeIngested, FactAsserted
+from attestari.events import EpisodeIngested, FactAsserted, Scope
 
 
 def _seed() -> Memory:
@@ -202,3 +205,105 @@ def test_postgres_keyed_commitments(monkeypatch: pytest.MonkeyPatch) -> None:
     assert mem.verify_audit().ok  # ledger untouched
     assert not mem.verify_audit(deep=True).ok
     _pg_reset()
+
+
+# --- altered ciphertext, on every durable tier ------------------------------ #
+
+
+def _flip_last_byte(token: str) -> str:
+    raw = bytearray(base64.b64decode(token))
+    raw[-1] ^= 1
+    return base64.b64encode(bytes(raw)).decode()
+
+
+@pytest.mark.parametrize("change", [_flip_last_byte, lambda token: "not base64"])
+@pytest.mark.parametrize("kind", ["episode_ingested", "fact_asserted"])
+def test_sqlite_deep_verify_locates_altered_ciphertext(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, kind: str, change
+) -> None:
+    """Deep verification used to stop with a bare InvalidTag here."""
+    pytest.importorskip("cryptography")
+    from attestari.crypto import generate_kek
+
+    monkeypatch.setenv("ATTESTARI_KEK", generate_kek())
+    mem = Memory.local(tmp_path / "log.db")
+    mem.add("I live in Berlin.", subject_id="u1")
+    mem.add("I live in Rome.", subject_id="u2")
+    conn = mem.store._conn
+    seq, payload = conn.execute(
+        "SELECT seq, payload FROM event WHERE kind = ? ORDER BY seq DESC LIMIT 1", (kind,)
+    ).fetchone()
+    event = json.loads(payload)
+    field = "payload" if kind == "episode_ingested" else "object"
+    event[field] = change(event[field])
+    conn.execute("UPDATE event SET payload = ? WHERE seq = ?", (json.dumps(event), seq))
+
+    fresh = Memory.local(tmp_path / "log.db")
+    report = fresh.verify_audit(deep=True)
+    assert (report.ok, report.broken_at) == (False, seq)
+    # A read still refuses it, and says how to find it.
+    with pytest.raises(Exception) as caught:
+        fresh.timeline()
+    assert "verify --deep" in " ".join(caught.value.__notes__)
+
+
+@pytest.mark.skipif(not DSN, reason="set ATTESTARI_DATABASE_URL to run Postgres tests")
+def test_postgres_deep_verify_locates_altered_ciphertext(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("cryptography")
+    from attestari.crypto import generate_kek
+
+    monkeypatch.setenv("ATTESTARI_KEK", generate_kek())
+    _pg_reset()
+    mem = Memory.postgres(DSN)
+    mem.add("I live in Berlin.", subject_id="u1")
+    row = mem.store._conn.execute(
+        "SELECT event_seq, object FROM fact_event WHERE op = 'asserted'"
+    ).fetchone()
+    mem.store._conn.execute(
+        "UPDATE fact_event SET object = %s WHERE event_seq = %s",
+        (_flip_last_byte(row["object"]), row["event_seq"]),
+    )
+    report = mem.verify_audit(deep=True)
+    assert (report.ok, report.broken_at) == (False, row["event_seq"])
+
+
+@pytest.mark.skipif(not DSN, reason="set ATTESTARI_DATABASE_URL to run Postgres tests")
+def test_postgres_is_verified_by_a_role_that_can_only_read(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    pytest.importorskip("cryptography")
+    from urllib.parse import urlsplit, urlunsplit
+
+    from attestari.cli import main
+    from attestari.crypto import generate_kek
+
+    monkeypatch.setenv("ATTESTARI_KEK", generate_kek())
+    _pg_reset()
+    mem = Memory.postgres(DSN)
+    mem.add("I live in Berlin.", subject_id="u1")
+    mem.add("I live in Rome.", subject_id="u2")
+    mem.forget("u1")
+    # Leave the search tables behind the log, as an add() that fails while
+    # extracting does: opening the ledger normally would bring them up to date.
+    mem.store.append(
+        EpisodeIngested(str(uuid.uuid4()), hashlib.sha256(b"x").hexdigest(), "x", Scope())
+    )
+    conn, role = mem.store._conn, f"auditor_{uuid.uuid4().hex[:8]}"
+    schema = conn.execute("SELECT current_schema() AS s").fetchone()["s"]
+    conn.execute(f"CREATE ROLE {role} LOGIN PASSWORD 'auditor'")
+    try:
+        conn.execute(f'GRANT SELECT ON ALL TABLES IN SCHEMA "{schema}" TO {role}')
+        parts = urlsplit(DSN)
+        host = parts.netloc.rpartition("@")[2]
+        monkeypatch.setenv(
+            "ATTESTARI_DATABASE_URL",
+            urlunsplit(parts._replace(netloc=f"{role}:auditor@{host}")),
+        )
+        assert main(["verify", "--deep", "--user", "u1"]) == 0
+        monkeypatch.delenv("ATTESTARI_KEK")
+        assert main(["verify", "--user", "u1"]) == 0
+        assert main(["verify", "--deep"]) == 2
+        assert "BROKEN" not in capsys.readouterr().out
+    finally:
+        conn.execute(f"DROP OWNED BY {role}")
+        conn.execute(f"DROP ROLE {role}")

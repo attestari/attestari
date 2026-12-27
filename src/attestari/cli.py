@@ -2,14 +2,19 @@
 
 - `attestari verify`: re-check the tamper-evident audit chain (and, with
   ``--user``, a subject's erasure) against the current ledger, exiting non-zero
-  on any mismatch so it drops straight into CI and audit scripts.
+  on any mismatch so it drops straight into CI and audit scripts. With
+  ``--head``, also check that a head hash recorded earlier is still part of
+  this history: the way to notice a rewrite of the whole chain.
 - `attestari evidence`: write a regulator-facing evidence bundle
   (``evidence.json`` + ``EVIDENCE.md``) re-derived from the live ledger — the
   audit head hash, the erasure register re-checked now, and persisted deletion
   certificates where the tier keeps them. See ``auditor/`` for who this is for.
 
-The ledger is the zero-infra SQLite store by default (``Memory.local``); set
-``ATTESTARI_DATABASE_URL`` to verify a Postgres deployment instead.
+The ledger is found the way the server and the MCP server find theirs:
+``ATTESTARI_DATABASE_URL`` for Postgres, else the SQLite file at
+``ATTESTARI_SQLITE_PATH`` (default ``~/.attestari/attestari.db``). It is opened
+read-only. Exit codes: 0 everything holds, 1 a check failed, 2 the check could
+not be made (no ledger there, or a KEK is needed).
 """
 
 from __future__ import annotations
@@ -17,25 +22,65 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
+import warnings
 from pathlib import Path
+
+from .audit import GENESIS
+from .crypto import EncryptionKeyError
+from .store_sqlite import DEFAULT_PATH, SQLiteEventStore
+
+_MIN_HEAD = 12  # hex digits; enough that a prefix names one entry
 
 
 def _open_memory():
     from .memory import Memory
 
-    dsn = os.environ.get("ATTESTARI_DATABASE_URL")
-    return Memory.postgres(dsn) if dsn else Memory.local()
+    # Without the KEK the chain and erasures can still be checked, so the
+    # store's warning about it would only be noise here: --deep says it outright.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        if dsn := os.environ.get("ATTESTARI_DATABASE_URL"):
+            from .embed import HashEmbedder
+            from .store_postgres import PostgresEventStore, PostgresProjectionBackend
+
+            store = PostgresEventStore(dsn, read_only=True)
+            embedder = HashEmbedder()
+            backend = PostgresProjectionBackend(store, embedder)
+            return Memory(store=store, embedder=embedder, backend=backend)
+        path = os.environ.get("ATTESTARI_SQLITE_PATH") or DEFAULT_PATH
+        return Memory(store=SQLiteEventStore(path, read_only=True))
 
 
-def _cmd_verify(mem, *, user: str | None, deep: bool) -> int:
+def _check_head(mem, recorded: str) -> bool:
+    """Is a head hash someone wrote down earlier still an entry of this chain?"""
+    wanted = recorded.strip().rstrip("…").lower()
+    if len(wanted) < _MIN_HEAD:
+        print(f"recorded head -> too short to check; give at least {_MIN_HEAD} characters")
+        return False
+    if GENESIS.startswith(wanted):
+        print("recorded head -> recorded while the ledger was empty, so it says nothing about it")
+        return True
+    for entry in mem.store.audit_entries():
+        if entry.entry_hash.startswith(wanted):
+            print(f"recorded head -> still on the chain, at seq {entry.seq}")
+            return True
+    print("recorded head -> NOT on the chain: the history before it was rewritten, or this is "
+          "another ledger")
+    return False
+
+
+def _cmd_verify(mem, *, user: str | None, deep: bool, head: str | None = None) -> int:
     """Print the verification result; return 0 if everything holds, 1 otherwise."""
     report = mem.verify_audit(deep=deep)
     label = "audit deep" if deep else "audit chain"
     if report.ok:
-        print(f"{label} -> ok=True, {report.entries} entries, head {report.head[:12]}…")
+        print(f"{label} -> ok=True, {report.entries} entries, head {report.head}")
     else:
         print(f"{label} -> ok=False — BROKEN at seq {report.broken_at} ({report.entries} entries)")
     ok = report.ok
+    if head is not None:
+        ok = _check_head(mem, head) and ok
 
     # A subject's erasure claim is only trustworthy on an intact chain, so we
     # always report the chain first, then the per-subject check on top of it.
@@ -66,7 +111,7 @@ def _cmd_evidence(mem, *, out: str, deep: bool) -> int:
     v = bundle["verification"]
     erased = sum(1 for row in bundle["erasures"] if row["erased"])
     print(f"wrote {directory / 'evidence.json'} and {directory / 'EVIDENCE.md'}")
-    print(f"  chain -> ok={v['ok']}, {v['entries']} entries, head {v['head'][:12]}…")
+    print(f"  chain -> ok={v['ok']}, {v['entries']} entries, head {v['head']}")
     print(f"  erasures -> {erased}/{len(bundle['erasures'])} complete")
     if not bundle["ok"]:
         print("  RESULT: FAIL — see EVIDENCE.md for the failing check(s)")
@@ -86,7 +131,13 @@ def main(argv: list[str] | None = None, *, memory=None) -> int:
     v.add_argument(
         "--deep",
         action="store_true",
-        help="Deep check: re-hash stored content, not just the chain links.",
+        help="Deep check: re-hash stored content, not just the chain links. Needs ATTESTARI_KEK "
+        "if the ledger is encrypted.",
+    )
+    v.add_argument(
+        "--head",
+        metavar="HASH",
+        help="Also check that this head hash, recorded earlier, is still part of the history.",
     )
 
     e = sub.add_parser(
@@ -102,7 +153,8 @@ def main(argv: list[str] | None = None, *, memory=None) -> int:
     e.add_argument(
         "--deep",
         action="store_true",
-        help="Deep check: re-hash stored content, not just the chain links.",
+        help="Deep check: re-hash stored content, not just the chain links. Needs ATTESTARI_KEK "
+        "if the ledger is encrypted.",
     )
 
     args = parser.parse_args(argv)
@@ -110,10 +162,20 @@ def main(argv: list[str] | None = None, *, memory=None) -> int:
         parser.print_help()
         return 2
 
-    mem = memory if memory is not None else _open_memory()
-    if args.command == "evidence":
-        return _cmd_evidence(mem, out=args.out, deep=args.deep)
-    return _cmd_verify(mem, user=args.user, deep=args.deep)
+    try:
+        mem = memory if memory is not None else _open_memory()
+        if args.command == "evidence":
+            return _cmd_evidence(mem, out=args.out, deep=args.deep)
+        return _cmd_verify(mem, user=args.user, deep=args.deep, head=args.head)
+    except FileNotFoundError as exc:
+        print(
+            f"attestari: {exc}. Set ATTESTARI_SQLITE_PATH to the ledger's file, or "
+            "ATTESTARI_DATABASE_URL for Postgres.",
+            file=sys.stderr,
+        )
+    except (EncryptionKeyError, ImportError) as exc:
+        print(f"attestari: {exc}", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":  # pragma: no cover - entrypoint

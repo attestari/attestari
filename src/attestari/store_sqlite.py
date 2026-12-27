@@ -121,6 +121,34 @@ class _SQLiteKeyring:
         return {r["subject_id"]: bytes(r["wrapped_dek"]) for r in rows}
 
 
+def _connect_read_only(path: Path) -> sqlite3.Connection:
+    if not path.is_file():
+        raise FileNotFoundError(f"no ledger at {path}")
+
+    def connect(mode: str) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            f"{path.resolve().as_uri()}?{mode}",
+            uri=True,
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("SELECT count(*) FROM audit_entry").fetchone()
+        return conn
+
+    try:
+        return connect("mode=ro")
+    except sqlite3.OperationalError:
+        # A copy in a folder we can't write to: SQLite can't create the index
+        # file it reads a write-ahead log through. With no log beside the copy
+        # there is nothing to index, and the file can be read as it stands.
+        wal = path.with_name(path.name + "-wal")
+        if wal.exists() and wal.stat().st_size:
+            raise
+        return connect("immutable=1")
+
+
 class SQLiteEventStore:
     """Durable, totally-ordered event log in a single local SQLite file."""
 
@@ -128,8 +156,22 @@ class SQLiteEventStore:
         self,
         path: str | os.PathLike | None = None,
         cipher: NullCipher | EnvelopeCipher | None = None,
+        *,
+        read_only: bool = False,
     ) -> None:
+        """Open the ledger at `path`, creating it if it isn't there.
+
+        `read_only=True` is for checking a ledger without touching it: the file
+        must exist, and neither it nor its permissions change."""
         p = Path(path if path is not None else DEFAULT_PATH).expanduser()
+        self._lock = threading.RLock()
+        self._write_depth = 0  # see write_lock
+        self._scrub_due = False  # see _scrub_wal
+        if read_only:
+            self.path = p
+            self._conn = _connect_read_only(p)
+            self._attach_keys(cipher)
+            return
         if str(p) != ":memory:":
             existed = p.exists()
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -146,15 +188,12 @@ class SQLiteEventStore:
         # serialise other processes on the same file.
         self._conn = sqlite3.connect(str(p), check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
-        self._lock = threading.RLock()
-        self._write_depth = 0  # see write_lock
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=FULL")  # a committed append survives a crash
         self._conn.execute("PRAGMA busy_timeout=5000")
         # A deleted row's bytes otherwise stay in the file until something
         # overwrites them, and a shredded key must not (see _scrub_wal).
         self._conn.execute("PRAGMA secure_delete=ON")
-        self._scrub_due = False
         self._conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS event (
@@ -178,6 +217,9 @@ class SQLiteEventStore:
             );
             """
         )
+        self._attach_keys(cipher)
+
+    def _attach_keys(self, cipher: NullCipher | EnvelopeCipher | None) -> None:
         # Encryption is opt-in: EnvelopeCipher when ATTESTARI_KEK is set, else NullCipher.
         self.cipher = cipher or cipher_from_env()
         self._keys = KeyManager(self.cipher, _SQLiteKeyring(self._conn, self._lock))
@@ -227,27 +269,8 @@ class SQLiteEventStore:
             )
 
     def erased_refs(self) -> set[str]:
-        """Ids of episodes/facts whose content was **sanctioned-erased**: the
-        subject's DEK is destroyed AND a `SubjectForgotten` tombstone is on the
-        log. Deep audit verification skips exactly these entries; a destroyed
-        key with no tombstone is deliberately NOT included, so a rogue key
-        deletion fails verification instead of hiding."""
-        if not self.cipher.enabled:
-            return set()
-        live = set(self._keys.keyring.all())
-        out: set[str] = set()
-        tombstoned: set[str] = set()
-        raw = self._raw_events()
-        for ev in raw:
-            if isinstance(ev, SubjectForgotten):
-                tombstoned.add(ev.subject_id)
-        gone = {sid for sid in tombstoned if sid not in live}
-        for ev in raw:
-            if isinstance(ev, EpisodeIngested) and ev.scope.subject_id in gone:
-                out.add(ev.episode_id)
-            elif isinstance(ev, FactAsserted) and ev.scope.subject_id in gone:
-                out.add(ev.fact_id)
-        return out
+        """Ids of episodes/facts erased by a `forget()` (see `KeyManager`)."""
+        return self._keys.erased_refs(self._raw_events())
 
     # --- write path ----------------------------------------------------- #
 
@@ -331,6 +354,11 @@ class SQLiteEventStore:
 
     def events(self) -> list[Event]:
         return self._keys.open(self._raw_events())
+
+    def audit_events(self) -> list[Event]:
+        """`events()` for deep verification: altered content is returned as
+        stored, so the check can report where it is instead of failing to read."""
+        return self._keys.open(self._raw_events(), audit=True)
 
     def changes_since(self, position: LogPosition) -> tuple[LogPosition, list[Event]] | None:
         with self._lock:

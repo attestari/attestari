@@ -30,7 +30,6 @@ from .crypto import (
     KeyManager,
     NullCipher,
     cipher_from_env,
-    stored_in_clear,
 )
 from .embed import Embedder
 from .events import (
@@ -102,13 +101,23 @@ class PostgresEventStore:
     """Durable, totally-ordered event log backed by Postgres."""
 
     def __init__(
-        self, dsn: str | None = None, cipher: NullCipher | EnvelopeCipher | None = None
+        self,
+        dsn: str | None = None,
+        cipher: NullCipher | EnvelopeCipher | None = None,
+        *,
+        read_only: bool = False,
     ) -> None:
+        """Connect to the ledger at `dsn`. `read_only=True` is for checking a
+        ledger without touching it: the session refuses every write, and a role
+        with SELECT on the tables is enough."""
         import psycopg  # imported lazily so the core stays dependency-free
         from psycopg.rows import dict_row
 
         self.dsn = dsn or os.environ.get("ATTESTARI_DATABASE_URL", _DEFAULT_DSN)
+        self.read_only = read_only
         self._conn = psycopg.connect(self.dsn, autocommit=True, row_factory=dict_row)
+        if read_only:
+            self._conn.execute("SET default_transaction_read_only = on")
         # One connection serves every thread that shares this store (FastAPI
         # runs sync handlers on a thread pool). psycopg does not isolate
         # transaction blocks between threads — another thread's statement would
@@ -164,11 +173,7 @@ class PostgresEventStore:
     def erased_refs(self) -> set[str]:
         """Ids of episodes/facts whose content was **sanctioned-erased**: the
         subject's DEK is destroyed AND a `SubjectForgotten` tombstone is on the
-        log. Deep audit verification skips exactly these entries; a destroyed
-        key with no tombstone is deliberately NOT included, so a rogue key
-        deletion fails verification instead of hiding."""
-        if not self.cipher.enabled:
-            return set()
+        log (`KeyManager.erased_refs`, asked of the tables directly)."""
         with self._lock:
             rows = self._conn.execute(
                 """WITH gone AS (
@@ -178,12 +183,15 @@ class PostgresEventStore:
                    )
                    SELECT e.episode_id::text AS ref
                    FROM episode e JOIN gone g ON e.subject_id = g.sid
+                   WHERE %(kek)s OR left(e.content_hash, %(n)s) = %(prefix)s
                    UNION
                    SELECT f.fact_id::text AS ref
                    FROM fact_event f
                        JOIN episode e ON f.source_episode = e.episode_id
                        JOIN gone g ON e.subject_id = g.sid
-                   WHERE f.op = 'asserted'"""
+                   WHERE f.op = 'asserted'
+                     AND (%(kek)s OR left(e.content_hash, %(n)s) = %(prefix)s)""",
+                {"kek": self.cipher.enabled, "n": len(COMMIT_PREFIX), "prefix": COMMIT_PREFIX},
             ).fetchall()
         return {r["ref"] for r in rows}
 
@@ -392,6 +400,11 @@ class PostgresEventStore:
     def events(self) -> list[Event]:
         return self._snapshot(self._read_events)
 
+    def audit_events(self) -> list[Event]:
+        """`events()` for deep verification: altered content is returned as
+        stored, so the check can report where it is instead of failing to read."""
+        return self._snapshot(lambda: self._read_events(audit=True))
+
     def changes_since(self, position: LogPosition) -> tuple[LogPosition, list[Event]] | None:
         def read() -> tuple[LogPosition, list[Event]] | None:
             if not self._on_chain(position):
@@ -415,14 +428,13 @@ class PostgresEventStore:
                 self._conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 return read()
 
-    def _read_events(self, after_seq: int = 0) -> list[Event]:
+    def _read_events(self, after_seq: int = 0, audit: bool = False) -> list[Event]:
         """Events in the exact append order the audit chain committed, from
         after `after_seq`. event_seq (= the audit entry's seq) is a total order
         across the episode and fact_event tables, so deep verification aligns
         1:1. A full read (`after_seq=0`) also takes rows from before event_seq
         existed, which have none."""
         ordered: list[tuple[int, Event]] = []
-        encrypted = self.cipher.enabled
         since, params = ("", None) if after_seq == 0 else ("WHERE {}event_seq > %s", (after_seq,))
 
         episodes = self._conn.execute(
@@ -439,24 +451,9 @@ class PostgresEventStore:
                  ORDER BY f.event_seq, f.seq""",
             params,
         ).fetchall()
-        deks = self._keys.deks_for(  # {} when encryption is disabled
-            {r["subject_id"] for r in episodes if r["subject_id"]}
-            | {r["ep_subject_id"] for r in facts if r["ep_subject_id"]}
-        )
-
-        # Recorded before the KEK was set, so read as they are (KeyManager.open).
-        clear = {
-            row["episode_id"]
-            for row in (episodes if encrypted else ())
-            if stored_in_clear(row["content_hash"], row["payload"] or "")
-        }
         for row in episodes:
             subject_id = row["subject_id"]
             payload = row["payload"] or ""
-            if encrypted and subject_id and row["episode_id"] not in clear:
-                if subject_id not in deks:
-                    continue  # DEK destroyed -> subject erased: the episode is unreadable
-                payload = self.cipher.decrypt(deks[subject_id], payload)
             eid = str(row["episode_id"])
             scope = Scope(
                 subject_id=subject_id,
@@ -493,15 +490,8 @@ class PostgresEventStore:
                     if row["has_episode"]
                     else Scope()
                 )
-                obj = row["object"]
-                if encrypted:
-                    if not row["has_episode"]:
-                        continue  # no source episode to read the fact under
-                    in_clear = row.get("object_hash") is None and row["source_episode"] in clear
-                    if scope.subject_id and not in_clear:
-                        if scope.subject_id not in deks:
-                            continue  # source episode erased -> the fact is erased too
-                        obj = self.cipher.decrypt(deks[scope.subject_id], obj)
+                if self.cipher.enabled and not row["has_episode"]:
+                    continue  # no source episode to read the fact under
                 ordered.append(
                     (
                         eseq,
@@ -509,7 +499,7 @@ class PostgresEventStore:
                             fact_id=str(row["fact_id"]),
                             subject=row["subject"],
                             predicate=row["predicate"],
-                            object=obj,
+                            object=row["object"],
                             source_episode_id=src,
                             valid_from=row["valid_from"],
                             valid_to=row["valid_to"],
@@ -570,7 +560,7 @@ class PostgresEventStore:
                     )
                 )
         ordered.sort(key=lambda p: p[0])
-        return [ev for _, ev in ordered]
+        return self._keys.open([ev for _, ev in ordered], audit=audit)
 
     # --- helpers -------------------------------------------------------- #
 
@@ -620,6 +610,8 @@ class PostgresProjectionBackend:
         if not self.store._schema_is_current():
             return
         self.store._keys.warn_if_key_missing()
+        if self.store.read_only:
+            return
         if self.store.key_missing():
             return  # a rebuild would write ciphertext into the search tables
         with self.store.write_lock():

@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 
 from .audit import AuditReport, verify, verify_entries
 from .backend import InMemoryProjectionBackend, ProjectionBackend
-from .crypto import sign_certificate
+from .crypto import EncryptionKeyError, sign_certificate
 from .embed import Embedder, HashEmbedder
 from .events import (
     EntityMerged,
@@ -435,15 +435,23 @@ class Memory:
         events were erased with a destroyed key *and* a `SubjectForgotten`
         tombstone are skipped, while a destroyed key without a tombstone (a
         rogue shred) fails at that seq. The default (chain-only) needs no event
-        content at all.
+        content at all, and no KEK. Deep verification of an encrypted ledger
+        needs the KEK, and raises `EncryptionKeyError` without it.
         """
         if deep:
+            missing_fn = getattr(self.store, "key_missing", None)
+            if callable(missing_fn) and missing_fn():
+                raise EncryptionKeyError(
+                    "this ledger is encrypted, so checking its content needs the KEK it was "
+                    "created with; set ATTESTARI_KEK, or verify the chain only (without deep)"
+                )
+            events_fn = getattr(self.store, "audit_events", self.store.events)
             erased_fn = getattr(self.store, "erased_refs", None)
             erased = erased_fn() if callable(erased_fn) else frozenset()
             keys_fn = getattr(self.store, "commit_keys", None)
             keys = keys_fn() if callable(keys_fn) else {}
             return verify(
-                self.store.events(), self.store.audit_entries(), erased=erased, commit_keys=keys
+                events_fn(), self.store.audit_entries(), erased=erased, commit_keys=keys
             )
         return verify_entries(self.store.audit_entries())
 
