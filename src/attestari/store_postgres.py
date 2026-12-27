@@ -54,7 +54,15 @@ _DEFAULT_DSN = "postgresql://attestari:attestari@localhost:5432/attestari"
 # Appends hold it so two writers can't fork the audit chain; projection updates
 # hold it so they serialise with appends and with each other, across processes;
 # Memory.add() holds it while it decides supersession and writes the result.
-_LOG_LOCK = "SELECT pg_advisory_xact_lock(hashtext('attestari.event_log'))"
+# Advisory locks cover the whole database, so the key names the schema: ledgers
+# in schemas of their own (one per tenant, say) don't wait for each other. In
+# "public" it is the key every earlier version used, so old and new workers
+# still take turns during an upgrade.
+_LOG_LOCK = """
+    SELECT pg_advisory_xact_lock(hashtext(
+        'attestari.event_log'
+        || CASE current_schema() WHEN 'public' THEN '' ELSE ':' || current_schema() END))
+"""
 
 
 def _span(lo: int | None, hi: int | None) -> tuple[int, int] | None:
@@ -69,9 +77,13 @@ def _vec_literal(vec: list[float]) -> str:
 class _PostgresKeyring:
     """Keyring adapter over the `keyring` table (wrapped DEKs at rest)."""
 
-    def __init__(self, conn, lock: threading.RLock) -> None:
-        self._conn = conn
-        self._lock = lock
+    def __init__(self, store: PostgresEventStore) -> None:
+        self._store = store
+        self._lock = store._lock
+
+    @property
+    def _conn(self):
+        return self._store._conn
 
     def get(self, subject_id: str) -> bytes | None:
         with self._lock:
@@ -110,27 +122,48 @@ class PostgresEventStore:
         """Connect to the ledger at `dsn`. `read_only=True` is for checking a
         ledger without touching it: the session refuses every write, and a role
         with SELECT on the tables is enough."""
-        import psycopg  # imported lazily so the core stays dependency-free
-        from psycopg.rows import dict_row
-
         self.dsn = dsn or os.environ.get("ATTESTARI_DATABASE_URL", _DEFAULT_DSN)
         self.read_only = read_only
-        self._conn = psycopg.connect(self.dsn, autocommit=True, row_factory=dict_row)
-        if read_only:
-            self._conn.execute("SET default_transaction_read_only = on")
+        self._write_depth = 0  # see write_lock
+        self._closed = False
+        self._open_conn = self._connect()
         # One connection serves every thread that shares this store (FastAPI
         # runs sync handlers on a thread pool). psycopg does not isolate
         # transaction blocks between threads — another thread's statement would
         # run inside ours — so every use of the connection holds this lock,
         # and the projection backend shares it.
         self._lock = threading.RLock()
-        self._write_depth = 0  # see write_lock
         self._schema_current = False  # see _require_current_schema
         # Encryption is opt-in: EnvelopeCipher when ATTESTARI_KEK is set, else NullCipher.
         self.cipher = cipher or cipher_from_env()
         # Key lifecycle is delegated to the shared KeyManager; only the resting
         # place of the wrapped DEKs (the keyring table) is adapter-specific.
-        self._keys = KeyManager(self.cipher, _PostgresKeyring(self._conn, self._lock))
+        self._keys = KeyManager(self.cipher, _PostgresKeyring(self))
+
+    def _connect(self):
+        try:
+            import psycopg  # imported lazily so the core stays dependency-free
+            from psycopg.rows import dict_row
+        except ImportError as exc:
+            raise ImportError(
+                'the Postgres store needs the postgres extra: pip install "attestari[postgres]"'
+            ) from exc
+
+        conn = psycopg.connect(self.dsn, autocommit=True, row_factory=dict_row)
+        if self.read_only:
+            conn.execute("SET default_transaction_read_only = on")
+        return conn
+
+    @property
+    def _conn(self):
+        """The connection, opened again if the last one was lost (a database
+        restart, a failover, an idle timeout). The call that finds it lost
+        still fails, since it can't tell what the server had done; the next one
+        works. Never replaced inside a write block, whose earlier statements
+        were lost with the old connection."""
+        if self._open_conn.closed and not self._closed and not self._write_depth:
+            self._open_conn = self._connect()
+        return self._open_conn
 
     # --- crypto-shred key management ------------------------------------ #
 
@@ -575,7 +608,8 @@ class PostgresEventStore:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            self._closed = True
+            self._open_conn.close()
 
 
 class PostgresProjectionBackend:
@@ -599,10 +633,28 @@ class PostgresProjectionBackend:
         self.embedder = embedder
         self._projector = Projector(embedder)
         self._cache = ProjectionCache(store, self._projector)
-        self._conn = store._conn
         self._lock = store._lock  # same connection, so the same lock
-        self._dim = getattr(embedder, "dim", 384)
+        self._check_dimensions()
         self._sync_on_attach()
+
+    @property
+    def _conn(self):
+        return self.store._conn
+
+    def _check_dimensions(self) -> None:
+        # Found at the first add(), this would fail after the message was
+        # stored and lose the facts in it.
+        dim = getattr(self.embedder, "dim", None)
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT atttypmod AS dim FROM pg_attribute
+                    WHERE attrelid = to_regclass('edge') AND attname = 'embedding'"""
+            ).fetchone()
+        if dim is not None and row is not None and row["dim"] not in (-1, dim):
+            raise ValueError(
+                f"{type(self.embedder).__name__} makes {dim}-dimensional vectors, but this "
+                f"database's edge.embedding column holds {row['dim']}"
+            )
 
     def _sync_on_attach(self) -> None:
         # Bring the tables up to the log once. On an older schema, reads keep

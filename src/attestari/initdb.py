@@ -8,6 +8,16 @@ or the bundled docker-compose one):
     # or, with ATTESTARI_DATABASE_URL already set:
     python -m attestari.initdb
 
+To keep several ledgers apart in one database (one per tenant, say), give each
+a schema of its own and name it first in the DSN's search_path, with `public`
+after it. The extensions belong in `public`, where every schema can use them:
+
+    psql "$DSN" -c 'CREATE EXTENSION IF NOT EXISTS vector' \
+                -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm' -c 'CREATE SCHEMA tenant_a'
+    python -m attestari.initdb "$DSN?options=-csearch_path%3Dtenant_a,public"
+
+Use the same DSN, search_path included, with `Memory.postgres()`.
+
 Idempotent: the schema uses CREATE ... IF NOT EXISTS plus lightweight ALTER
 migrations, so re-running against an existing database is safe. Requires the
 `postgres` extra (psycopg) and a server with the pgvector extension available
@@ -33,7 +43,12 @@ def _redact(dsn: str) -> str:
 
 def init_db(dsn: str) -> None:
     """Apply the schema to `dsn`. Raises on connection/DDL errors."""
-    import psycopg  # the `postgres` extra; imported lazily
+    try:
+        import psycopg  # the `postgres` extra; imported lazily
+    except ImportError as exc:
+        raise ImportError(
+            'initdb needs the postgres extra: pip install "attestari[postgres]"'
+        ) from exc
 
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute(schema_sql())
