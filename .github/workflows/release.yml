@@ -1,0 +1,71 @@
+# Publishes the `attestari` package to PyPI. Run it by hand from main (Actions,
+# "release", Run workflow) on a commit that has passed CI.
+#
+# No token is stored: PyPI trusts this file in this repository, as set up under
+# the project's Publishing settings. A version can be uploaded once, ever.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Full SHA of the commit to release"
+        required: true
+      sha256:
+        description: "Expected SHA-256 of the wheel and the sdist, separated by a space"
+        required: true
+
+permissions: {}
+
+concurrency: release
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Build
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      # Builds are reproducible, so these are the files that were tested or the
+      # release stops here.
+      - name: Compare with the tested files
+        env:
+          COMMIT: ${{ inputs.commit }}
+          EXPECTED: ${{ inputs.sha256 }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          sha256sum dist/*
+          test "$(cat dist/*.whl | sha256sum | cut -d' ' -f1) $(cat dist/*.tar.gz | sha256sum | cut -d' ' -f1)" = "$EXPECTED"
+          test "$(find dist -type f | wc -l)" -eq 2
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # Apart from the build, so nothing the build runs can reach the upload's identity.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
