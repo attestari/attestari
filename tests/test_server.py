@@ -134,3 +134,17 @@ def test_malformed_dates_are_422_not_500() -> None:
     r = c.post("/v1/add", json={"text": "I live in Berlin.", "valid_from": "13/01/2026"})
     assert r.status_code == 422 and "valid_from" in r.json()["detail"]
     assert c.get("/v1/search", params={"q": "x", "limit": 0}).status_code == 422
+
+
+def test_a_missing_kek_is_a_503_that_says_so(tmp_path, monkeypatch) -> None:
+    pytest.importorskip("cryptography")
+    from attestari.crypto import generate_kek
+
+    monkeypatch.setenv("ATTESTARI_KEK", generate_kek())
+    Memory.local(tmp_path / "log.db").add("I live in Berlin.", subject_id="u1")
+    monkeypatch.delenv("ATTESTARI_KEK")
+    with pytest.warns(RuntimeWarning):
+        client = TestClient(create_app(Memory.local(tmp_path / "log.db")))
+    r = client.post("/v1/add", json={"text": "I live in Rome.", "subject_id": "u1"})
+    assert r.status_code == 503
+    assert "ATTESTARI_KEK is not set" in r.json()["detail"]

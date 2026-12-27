@@ -25,6 +25,9 @@ import hashlib
 import hmac
 import os
 import secrets
+import warnings
+from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Protocol
 
 from .events import EpisodeIngested, Event, FactAsserted
@@ -43,6 +46,36 @@ CERT_ALGORITHM = "hmac-sha256-kek-v1"
 # an unkeyed sha256 of a city or an employer can.
 _COMMIT_INFO = b"attestari/commit/v1"
 COMMIT_PREFIX = "k1:"
+
+
+class EncryptionKeyError(ValueError):
+    """`ATTESTARI_KEK` is missing, malformed, or not the key this ledger was
+    encrypted under. Raised before anything is written."""
+
+
+_KEY_MISSING = (
+    "this ledger is encrypted and ATTESTARI_KEK is not set, so its content can't be "
+    "read or added to; set the KEK it was created with"
+)
+
+
+def stored_in_clear(content_hash: str, payload: str) -> bool:
+    """Is an episode's payload, exactly as stored, the plain text its hash
+    commits to? True for a message recorded without a KEK. Needs no key."""
+    if content_hash.startswith(COMMIT_PREFIX):
+        return False
+    return hashlib.sha256(payload.encode()).hexdigest() == content_hash
+
+
+@dataclass(frozen=True, slots=True)
+class AtRest:
+    """How a subject's messages sit in the log, read as stored (no KEK needed):
+    how many are ciphertext, how many are plain text, and whether the data key
+    that opens the ciphertext is still in the keyring."""
+
+    sealed: int
+    clear: int
+    key: bool
 
 
 def commitment_key(dek: bytes) -> bytes:
@@ -99,7 +132,17 @@ class EnvelopeCipher:
         return self._seal(self._kek, dek)
 
     def unwrap(self, wrapped: bytes) -> bytes:
-        return self._open(self._kek, wrapped)
+        aead = self._aesgcm(self._kek)
+        from cryptography.exceptions import InvalidTag
+
+        try:
+            return aead.decrypt(wrapped[:_NONCE], wrapped[_NONCE:], None)
+        except InvalidTag as exc:
+            raise EncryptionKeyError(
+                "a data key in this ledger doesn't open with the current ATTESTARI_KEK: "
+                "either the KEK is not the one the ledger was encrypted under, or the "
+                "keyring was altered"
+            ) from exc
 
     def encrypt(self, dek: bytes, text: str) -> str:
         return base64.b64encode(self._seal(dek, text.encode())).decode()
@@ -124,7 +167,13 @@ class EnvelopeCipher:
     # --- internals ---
 
     def _aesgcm(self, key: bytes):
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # lazy
+        try:
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # lazy
+        except ImportError as exc:
+            raise ImportError(
+                'ATTESTARI_KEK is set, but encryption needs the crypto extra: '
+                'pip install "attestari[crypto]"'
+            ) from exc
 
         return AESGCM(key)
 
@@ -183,6 +232,7 @@ class KeyManager:
         self.cipher = cipher
         self.keyring = keyring
         self._unwrapped: dict[bytes, bytes] = {}  # wrapped DEK -> DEK (per-process memo)
+        self._kek_checked = False  # see _check_kek
 
     def dek_for(self, subject_id: str) -> bytes:
         """Get (or create + persist) the subject's data key, unwrapped.
@@ -195,11 +245,22 @@ class KeyManager:
         wrapped bytes, which no other key shares."""
         wrapped = self.keyring.get(subject_id)
         if wrapped is None:
+            self._check_kek()
             dek = self.cipher.new_dek()
             wrapped = self.cipher.wrap(dek)
             self.keyring.put(subject_id, wrapped)
             self._unwrapped[wrapped] = dek
         return self._unwrap(wrapped)
+
+    def _check_kek(self) -> None:
+        """Before minting a subject's first key, open one the ledger already
+        holds. A key minted under the wrong KEK would be stored next to the
+        others, and every read would fail under either KEK."""
+        if not self._kek_checked:
+            held = next(iter(self.keyring.all().values()), None)
+            if held is not None:
+                self._unwrap(held)
+                self._kek_checked = True
 
     def _unwrap(self, wrapped: bytes) -> bytes:
         dek = self._unwrapped.get(wrapped)
@@ -223,11 +284,38 @@ class KeyManager:
             wrapped = {s: w for s in subject_ids if (w := self.keyring.get(s)) is not None}
         return {s: self._unwrap(w) for s, w in wrapped.items()}
 
+    def key_missing(self) -> bool:
+        """Is this ledger encrypted, and opened without its KEK?"""
+        return not self.cipher.enabled and bool(self.keyring.all())
+
+    def warn_if_key_missing(self) -> None:
+        if self.key_missing():
+            warnings.warn(_KEY_MISSING, RuntimeWarning, stacklevel=4)
+
+    def at_rest(self, subject_ids: set[str], stored: Iterable[Event]) -> dict[str, AtRest]:
+        """`AtRest` for each of `subject_ids`, from the log's events as stored."""
+        sealed = dict.fromkeys(subject_ids, 0)
+        clear = dict.fromkeys(subject_ids, 0)
+        for ev in stored:
+            if isinstance(ev, EpisodeIngested) and ev.scope.subject_id in sealed:
+                counts = clear if stored_in_clear(ev.content_hash, ev.payload) else sealed
+                counts[ev.scope.subject_id] += 1
+        keys = self.keyring.all()
+        return {s: AtRest(sealed=sealed[s], clear=clear[s], key=s in keys) for s in subject_ids}
+
     def open(self, events: list[Event]) -> list[Event]:
         """`events` as a reader sees them: episode payloads and fact objects
-        decrypted, and those whose subject's key is gone (erased) left out."""
+        decrypted, and those whose subject's key is gone (erased) left out.
+
+        Messages recorded before the KEK was set are plain text in the log.
+        They, and the facts extracted from them, are read as they are."""
         if not self.cipher.enabled:
             return list(events)
+        clear = {
+            ev.episode_id
+            for ev in events
+            if isinstance(ev, EpisodeIngested) and stored_in_clear(ev.content_hash, ev.payload)
+        }
         deks = self.deks_for(
             {
                 ev.scope.subject_id
@@ -237,7 +325,15 @@ class KeyManager:
         )
         out: list[Event] = []
         for ev in events:
-            if isinstance(ev, EpisodeIngested) and ev.scope.subject_id:
+            if isinstance(ev, EpisodeIngested) and ev.episode_id in clear:
+                out.append(ev)
+            elif (
+                isinstance(ev, FactAsserted)
+                and ev.object_hash is None
+                and ev.source_episode_id in clear
+            ):
+                out.append(ev)
+            elif isinstance(ev, EpisodeIngested) and ev.scope.subject_id:
                 dek = deks.get(ev.scope.subject_id)
                 if dek is None:
                     continue  # DEK destroyed -> subject erased: episode is unreadable
@@ -278,8 +374,13 @@ class KeyManager:
         stored copy carries its ciphertext. The audit chain digests `committed`
         and the store persists `stored`. Anything else, and every event in an
         unencrypted deployment, passes through unchanged.
+
+        Without the KEK, an encrypted ledger refuses new content: it would be
+        stored as plain text beside the ciphertext.
         """
         if not self.cipher.enabled:
+            if isinstance(event, (EpisodeIngested, FactAsserted)) and self.key_missing():
+                raise EncryptionKeyError(f"{_KEY_MISSING}. Nothing was written")
             return event, event
         if isinstance(event, EpisodeIngested) and event.scope.subject_id:
             dek = self.dek_for(event.scope.subject_id)
@@ -347,7 +448,7 @@ def verify_certificate(cert: DeletionCertificate, kek_b64: str) -> bool:
     subject, manifest hash, timestamp — fails verification."""
     if not cert.signature or cert.algorithm != CERT_ALGORITHM:
         return False
-    cipher = EnvelopeCipher(base64.b64decode(kek_b64))
+    cipher = _cipher_from_b64(kek_b64)
     return cipher.verify_signature(certificate_payload(cert), base64.b64decode(cert.signature))
 
 
@@ -356,7 +457,17 @@ def cipher_from_env() -> NullCipher | EnvelopeCipher:
     kek_b64 = os.environ.get("ATTESTARI_KEK")
     if not kek_b64:
         return NullCipher()
-    return EnvelopeCipher(base64.b64decode(kek_b64))
+    return _cipher_from_b64(kek_b64)
+
+
+def _cipher_from_b64(kek_b64: str) -> EnvelopeCipher:
+    try:
+        return EnvelopeCipher(base64.b64decode(kek_b64))
+    except ValueError as exc:  # not base64, or the wrong length
+        raise EncryptionKeyError(
+            "the KEK must be base64 of a 16, 24 or 32-byte key; make one with "
+            '`python -c "from attestari import generate_kek; print(generate_kek())"`'
+        ) from exc
 
 
 def generate_kek() -> str:

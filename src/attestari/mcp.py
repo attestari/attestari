@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import inspect
 import os
+from datetime import datetime
 from typing import Any
 
 from .memory import ManifestChanged, Memory
@@ -83,12 +84,14 @@ def tool_search(
     as_of: str | None = None,
     limit: int = 5,
 ) -> dict[str, Any]:
-    try:
-        results = mem.search(query, subject_id=subject_id, as_of=as_of, limit=limit)
-    except ValueError:
-        # A malformed as_of should be a correctable tool error the agent can
-        # read and retry, not a crashed tool call.
-        return {"error": f"as_of must be an ISO date/datetime (e.g. 2026-01-01), got {as_of!r}"}
+    # Malformed input should be a correctable tool error the agent can read and
+    # retry, not a crashed tool call.
+    if as_of is not None:
+        try:
+            datetime.fromisoformat(as_of)
+        except ValueError:
+            return {"error": f"as_of must be an ISO date/datetime (e.g. 2026-01-01), got {as_of!r}"}
+    results = mem.search(query, subject_id=subject_id, as_of=as_of, limit=limit)
     return {
         "results": [
             {

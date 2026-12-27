@@ -21,7 +21,14 @@ from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from .audit import GENESIS, AuditEntry, next_entry
-from .crypto import EnvelopeCipher, InMemoryKeyring, KeyManager, NullCipher, cipher_from_env
+from .crypto import (
+    AtRest,
+    EnvelopeCipher,
+    InMemoryKeyring,
+    KeyManager,
+    NullCipher,
+    cipher_from_env,
+)
 from .events import EpisodeIngested, Event, FactAsserted, SubjectForgotten
 
 
@@ -79,7 +86,12 @@ class EventStore(Protocol):
     returns None when the position is no longer on the chain (a rolled-back
     write, a truncate), and the reader starts again from `LOG_START`. A
     projection backend uses it to fold only what is new; a store without it
-    gets a full fold on every read."""
+    gets a full fold on every read.
+
+    `at_rest(subject_ids)` and `key_missing()` describe the log as stored, for
+    signing certificates and for evidence: whether a subject's messages are
+    encrypted, whether their data key remains, and whether the ledger was
+    opened without the KEK it needs."""
 
     def append(self, event: Event) -> None: ...
 
@@ -129,6 +141,17 @@ class InMemoryEventStore:
         """Commitment keys of the subjects whose DEK is intact (deep verify)."""
         with self._lock:
             return self._keys.commit_keys()
+
+    def key_missing(self) -> bool:
+        """Is this ledger encrypted, and opened without its KEK?"""
+        with self._lock:
+            return self._keys.key_missing()
+
+    def at_rest(self, subject_ids: set[str]) -> dict[str, AtRest]:
+        """How each subject's messages are stored: sealed or in the clear, and
+        whether their data key remains (see `AtRest`)."""
+        with self._lock:
+            return self._keys.at_rest(subject_ids, self._log)
 
     def erased_refs(self) -> set[str]:
         """Ids of episodes/facts whose content was **sanctioned-erased**: the

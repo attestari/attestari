@@ -37,7 +37,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .audit import GENESIS, AuditEntry, next_entry
-from .crypto import EnvelopeCipher, KeyManager, NullCipher, cipher_from_env
+from .crypto import AtRest, EnvelopeCipher, KeyManager, NullCipher, cipher_from_env
 from .events import (
     EntityMerged,
     EntityUnmerged,
@@ -177,6 +177,7 @@ class SQLiteEventStore:
         # Encryption is opt-in: EnvelopeCipher when ATTESTARI_KEK is set, else NullCipher.
         self.cipher = cipher or cipher_from_env()
         self._keys = KeyManager(self.cipher, _SQLiteKeyring(self._conn, self._lock))
+        self._keys.warn_if_key_missing()
 
     @staticmethod
     def _restrict(p: Path, mode: int) -> None:
@@ -194,6 +195,21 @@ class SQLiteEventStore:
     def commit_keys(self) -> dict[str, bytes]:
         """Commitment keys of the subjects whose DEK is intact (deep verify)."""
         return self._keys.commit_keys()
+
+    def key_missing(self) -> bool:
+        """Is this ledger encrypted, and opened without its KEK?"""
+        return self._keys.key_missing()
+
+    def at_rest(self, subject_ids: set[str]) -> dict[str, AtRest]:
+        """How each subject's messages are stored: sealed or in the clear, and
+        whether their data key remains (see `AtRest`)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT kind, payload FROM event WHERE kind = 'episode_ingested'"
+            ).fetchall()
+            return self._keys.at_rest(
+                subject_ids, (_decode(r["kind"], r["payload"]) for r in rows)
+            )
 
     def erased_refs(self) -> set[str]:
         """Ids of episodes/facts whose content was **sanctioned-erased**: the

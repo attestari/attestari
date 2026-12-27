@@ -352,7 +352,9 @@ class Memory:
         """Right-to-be-forgotten: destroy the subject's lineage and return a
         certificate proving it happened — HMAC-signed under a KEK-derived key
         when encryption is enabled (verify with `crypto.verify_certificate`),
-        unsigned in the logical-delete (no-KEK) mode.
+        unsigned when the delete is only logical: with no KEK, or when some of
+        the subject's messages were recorded before the KEK was set and so are
+        still plain text in the log.
 
         With `dry_run=True` nothing is destroyed: the certificate that *would*
         be issued is computed and returned (same subject, counts, and manifest
@@ -394,9 +396,18 @@ class Memory:
 
             # Sign under the store's cipher (the KEK is the deployment's root of
             # trust). NullCipher deployments get an unsigned certificate — honest,
-            # since logical delete has no key to anchor a signature to.
+            # since logical delete has no key to anchor a signature to. So do
+            # subjects with messages from before the KEK was set: destroying
+            # their key leaves that text readable in the log.
             cipher = getattr(self.store, "cipher", None)
-            if cipher is not None:
+            at_rest = getattr(self.store, "at_rest", None)
+            in_clear = (
+                cipher is not None
+                and cipher.enabled
+                and callable(at_rest)
+                and at_rest({subject_id})[subject_id].clear > 0
+            )
+            if cipher is not None and not in_clear:
                 certificate = sign_certificate(certificate, cipher)
 
             self.store.append(SubjectForgotten(subject_id=subject_id, requested_by=requested_by))

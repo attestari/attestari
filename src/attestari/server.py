@@ -23,10 +23,11 @@ import os
 from datetime import datetime
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
+from .crypto import EncryptionKeyError
 from .memory import Memory
 from .projection import Edge
 from .store import ForgottenSubjectError
@@ -159,6 +160,11 @@ def create_app(memory: Memory | None = None) -> FastAPI:
             "click-to-trace provenance) lives at [`/`](/)."
         ),
     )
+
+    @app.exception_handler(EncryptionKeyError)
+    def key_error(_: Request, exc: EncryptionKeyError) -> JSONResponse:
+        # The server's KEK is missing or wrong: nothing the caller can change.
+        return JSONResponse(status_code=503, content={"detail": str(exc)})
 
     @app.get("/healthz", summary="Liveness check")
     def healthz() -> dict[str, str]:

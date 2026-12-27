@@ -22,7 +22,16 @@ from contextlib import contextmanager
 from datetime import datetime
 
 from .audit import GENESIS, AuditEntry, next_entry
-from .crypto import EnvelopeCipher, KeyManager, NullCipher, cipher_from_env
+from .crypto import (
+    COMMIT_PREFIX,
+    AtRest,
+    EncryptionKeyError,
+    EnvelopeCipher,
+    KeyManager,
+    NullCipher,
+    cipher_from_env,
+    stored_in_clear,
+)
 from .embed import Embedder
 from .events import (
     EntityMerged,
@@ -123,6 +132,34 @@ class PostgresEventStore:
     def commit_keys(self) -> dict[str, bytes]:
         """Commitment keys of the subjects whose DEK is intact (deep verify)."""
         return self._keys.commit_keys()
+
+    def key_missing(self) -> bool:
+        """Is this ledger encrypted, and opened without its KEK?"""
+        return self._keys.key_missing()
+
+    def at_rest(self, subject_ids: set[str]) -> dict[str, AtRest]:
+        """How each subject's messages are stored: sealed or in the clear, and
+        whether their data key remains (see `AtRest`)."""
+        ids = sorted(subject_ids)
+        with self._lock:
+            # crypto.stored_in_clear, counted where the rows are.
+            rows = self._conn.execute(
+                """SELECT s.id,
+                          count(e.episode_id) AS total,
+                          count(e.episode_id) FILTER (
+                              WHERE left(e.content_hash, %s) <> %s
+                                AND encode(sha256(convert_to(COALESCE(e.payload, ''), 'UTF8')),
+                                           'hex') = e.content_hash) AS clear,
+                          EXISTS (SELECT 1 FROM keyring k WHERE k.subject_id = s.id) AS key
+                     FROM unnest(%s::text[]) AS s(id)
+                     LEFT JOIN episode e ON e.subject_id = s.id
+                    GROUP BY s.id""",
+                (len(COMMIT_PREFIX), COMMIT_PREFIX, ids),
+            ).fetchall()
+        return {
+            r["id"]: AtRest(sealed=r["total"] - r["clear"], clear=r["clear"], key=r["key"])
+            for r in rows
+        }
 
     def erased_refs(self) -> set[str]:
         """Ids of episodes/facts whose content was **sanctioned-erased**: the
@@ -407,10 +444,16 @@ class PostgresEventStore:
             | {r["ep_subject_id"] for r in facts if r["ep_subject_id"]}
         )
 
+        # Recorded before the KEK was set, so read as they are (KeyManager.open).
+        clear = {
+            row["episode_id"]
+            for row in (episodes if encrypted else ())
+            if stored_in_clear(row["content_hash"], row["payload"] or "")
+        }
         for row in episodes:
             subject_id = row["subject_id"]
             payload = row["payload"] or ""
-            if encrypted and subject_id:
+            if encrypted and subject_id and row["episode_id"] not in clear:
                 if subject_id not in deks:
                     continue  # DEK destroyed -> subject erased: the episode is unreadable
                 payload = self.cipher.decrypt(deks[subject_id], payload)
@@ -454,7 +497,8 @@ class PostgresEventStore:
                 if encrypted:
                     if not row["has_episode"]:
                         continue  # no source episode to read the fact under
-                    if scope.subject_id:
+                    in_clear = row.get("object_hash") is None and row["source_episode"] in clear
+                    if scope.subject_id and not in_clear:
                         if scope.subject_id not in deks:
                             continue  # source episode erased -> the fact is erased too
                         obj = self.cipher.decrypt(deks[scope.subject_id], obj)
@@ -575,6 +619,9 @@ class PostgresProjectionBackend:
         # working from the tables as they are, and writes ask for initdb.
         if not self.store._schema_is_current():
             return
+        self.store._keys.warn_if_key_missing()
+        if self.store.key_missing():
+            return  # a rebuild would write ciphertext into the search tables
         with self.store.write_lock():
             emptied = self._conn.execute(
                 """SELECT NOT EXISTS (SELECT 1 FROM edge)
@@ -725,6 +772,11 @@ class PostgresProjectionBackend:
         self._write_entities([proj.entities[c] for c in sorted(entities) if c in proj.entities])
 
     def _rebuild_tables(self) -> None:
+        if self.store.key_missing():
+            raise EncryptionKeyError(
+                "the search tables need rebuilding, which can't be done without the KEK "
+                "this ledger is encrypted under; set ATTESTARI_KEK. Nothing was written"
+            )
         proj = self._projector.build(self.store.events())
         self._conn.execute("TRUNCATE entity, edge")
         self._write_entities(list(proj.entities.values()))

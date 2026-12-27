@@ -12,6 +12,7 @@ from __future__ import annotations
 from .audit import AuditEntry, AuditReport, verify, verify_entries
 from .backend import InMemoryProjectionBackend, ProjectionBackend
 from .crypto import (
+    EncryptionKeyError,
     EnvelopeCipher,
     NullCipher,
     certificate_payload,
@@ -73,6 +74,7 @@ __all__ = [
     "HashEmbedder",
     "SentenceTransformerEmbedder",
     "default_embedder",
+    "EncryptionKeyError",
     "EnvelopeCipher",
     "NullCipher",
     "cipher_from_env",
