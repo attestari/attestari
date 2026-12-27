@@ -35,6 +35,7 @@ jobs:
         run: |
           npm ci
           npm run typecheck
+          npm test
 
   test:
     runs-on: ubuntu-latest

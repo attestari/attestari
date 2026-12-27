@@ -19,7 +19,9 @@ await attestari.add("I moved to Berlin.", { subjectId: "user_42", validFrom: "20
 await attestari.answer("where does the user live", { subjectId: "user_42" });               // "Berlin"
 await attestari.answer("where did the user live", { subjectId: "user_42", asOf: "2020-01-01" }); // "Delhi"
 
-const cert = await attestari.forget("user_42");   // provable deletion + certificate
+// forget(subjectId, requestedBy, dryRun, expectedManifest): separate arguments, no options object
+const preview = await attestari.forget("user_42", "dpo", true);                          // erases nothing
+const cert = await attestari.forget("user_42", "dpo", false, preview.manifest_hash);     // erases what was previewed + certificate
 const audit = await attestari.verifyAudit();       // { ok: true, ... }
 ```
 
@@ -27,4 +29,5 @@ const audit = await attestari.verifyAudit();       // { ok: true, ... }
 npm install
 npm run build       # emits dist/
 npm run typecheck   # tsc --noEmit
+npm test            # builds, then node --test
 ```

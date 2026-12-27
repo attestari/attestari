@@ -3,6 +3,13 @@
 What changed in the `attestari` package, newest first. Releases up to 0.0.8 are
 described on [GitHub](https://github.com/attestari/attestari/releases).
 
+## Unreleased
+
+- TypeScript client: `forget()` throws a `TypeError`, before sending anything, when
+  it is given an options object. From plain JavaScript,
+  `forget(id, { dryRun: true })` ignored the option and erased the subject. The
+  arguments are separate: `forget(subjectId, requestedBy, dryRun, expectedManifest)`.
+
 ## 0.0.9 — 2026-12-27
 
 ### When upgrading

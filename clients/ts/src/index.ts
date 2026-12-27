@@ -146,13 +146,23 @@ export class AttestariClient {
    *  left unsigned (`signature === null`), so it never verifies as a real deletion.
    *  Pass a preview's `manifest_hash` as `expectedManifest` to erase only what was
    *  previewed; if the records changed since, this throws (409) and nothing is erased.
-   *  Servers before 0.0.9 ignore `expectedManifest`. */
+   *  Servers before 0.0.9 ignore `expectedManifest`.
+   *
+   *  These are separate arguments, not an options object. Anything but a string as
+   *  `requestedBy` throws before a request is sent, or `forget(id, { dryRun: true })`
+   *  from plain JavaScript would erase the subject instead of previewing. */
   async forget(
     subjectId: string,
     requestedBy = "ts-sdk",
     dryRun = false,
     expectedManifest?: string,
   ): Promise<DeletionCertificate> {
+    if (typeof requestedBy !== "string") {
+      throw new TypeError(
+        "forget() takes separate arguments, not an options object: " +
+          "forget(subjectId, requestedBy, dryRun, expectedManifest). Nothing was erased.",
+      );
+    }
     return this.request(
       "POST",
       `/v1/forget/${encodeURIComponent(subjectId)}${AttestariClient.qs({

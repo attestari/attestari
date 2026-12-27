@@ -9,6 +9,7 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test",
     "prepublishOnly": "npm run build"
   },
   "keywords": ["ai", "agents", "memory", "attestari", "mcp", "llm", "rag", "deletion", "gdpr", "audit", "provenance", "langchain", "typescript", "sdk", "event-sourcing"],
