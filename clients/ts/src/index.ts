@@ -143,17 +143,22 @@ export class AttestariClient {
 
   /** Right-to-be-forgotten. Pass `dryRun` to preview the certificate that would
    *  be issued (counts + manifest) without destroying anything — the preview is
-   *  left unsigned (`signature === null`), so it never verifies as a real deletion. */
+   *  left unsigned (`signature === null`), so it never verifies as a real deletion.
+   *  Pass a preview's `manifest_hash` as `expectedManifest` to erase only what was
+   *  previewed; if the records changed since, this throws (409) and nothing is erased.
+   *  Servers before 0.0.9 ignore `expectedManifest`. */
   async forget(
     subjectId: string,
     requestedBy = "ts-sdk",
     dryRun = false,
+    expectedManifest?: string,
   ): Promise<DeletionCertificate> {
     return this.request(
       "POST",
       `/v1/forget/${encodeURIComponent(subjectId)}${AttestariClient.qs({
         requested_by: requestedBy,
         dry_run: dryRun ? "true" : undefined,
+        expected_manifest: expectedManifest,
       })}`,
     );
   }

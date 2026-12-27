@@ -25,11 +25,12 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .crypto import EncryptionKeyError
-from .memory import Memory
+from .memory import ManifestChanged, Memory
 from .projection import Edge
+from .records import DeletionCertificate
 from .store import ForgottenSubjectError
 
 
@@ -86,6 +87,21 @@ def _edge_dict(e: Edge) -> dict[str, Any]:
     }
 
 
+def _certificate_dict(cert: DeletionCertificate) -> dict[str, Any]:
+    return {
+        "certificate_id": cert.certificate_id,
+        "subject_id": cert.subject_id,
+        "requested_by": cert.requested_by,
+        "episodes_deleted": cert.episodes_deleted,
+        "facts_deleted": cert.facts_deleted,
+        "manifest_hash": cert.manifest_hash,
+        "issued_at": _iso(cert.issued_at),
+        "signature": cert.signature,
+        "algorithm": cert.algorithm,
+        "dry_run": cert.dry_run,
+    }
+
+
 def _wrap_upstream(mem: Memory) -> Any:
     """Build the governed client from `ATTESTARI_WRAP_UPSTREAM`, or None.
 
@@ -116,7 +132,7 @@ def _wrap_upstream(mem: Memory) -> Any:
 
 class WrapAddRequest(BaseModel):
     text: str
-    subject_id: str
+    subject_id: str = Field(min_length=1)
 
 
 class WrapSearchRequest(BaseModel):
@@ -126,7 +142,7 @@ class WrapSearchRequest(BaseModel):
 
 class AddRequest(BaseModel):
     text: str
-    subject_id: str | None = None
+    subject_id: str | None = Field(default=None, min_length=1)
     agent_id: str | None = None
     session_id: str | None = None
     org_id: str | None = None
@@ -252,7 +268,10 @@ def create_app(memory: Memory | None = None) -> FastAPI:
         summary="Right-to-be-forgotten: crypto-shred + signed certificate",
     )
     def forget(
-        subject_id: str, requested_by: str = "system", dry_run: bool = False
+        subject_id: str,
+        requested_by: str = "system",
+        dry_run: bool = False,
+        expected_manifest: str | None = None,
     ) -> dict[str, Any]:
         """Erase one subject's entire scope (GDPR Art. 17). With encryption
         enabled (`ATTESTARI_KEK`), their per-subject key is **destroyed**, so the
@@ -266,20 +285,24 @@ def create_app(memory: Memory | None = None) -> FastAPI:
         Pass `dry_run=true` to preview the certificate that *would* be issued
         (same counts + manifest) **without destroying anything** — the preview
         is left unsigned, so it can never verify as a real deletion.
+
+        Pass a preview's `manifest_hash` as `expected_manifest` to erase only
+        what was previewed: if the subject's records have changed since, the
+        request returns **409** with the current preview and erases nothing.
         """
-        cert = mem.forget(subject_id, requested_by=requested_by, dry_run=dry_run)
-        return {
-            "certificate_id": cert.certificate_id,
-            "subject_id": cert.subject_id,
-            "requested_by": cert.requested_by,
-            "episodes_deleted": cert.episodes_deleted,
-            "facts_deleted": cert.facts_deleted,
-            "manifest_hash": cert.manifest_hash,
-            "issued_at": _iso(cert.issued_at),
-            "signature": cert.signature,
-            "algorithm": cert.algorithm,
-            "dry_run": cert.dry_run,
-        }
+        try:
+            cert = mem.forget(
+                subject_id,
+                requested_by=requested_by,
+                dry_run=dry_run,
+                expected_manifest=expected_manifest,
+            )
+        except ManifestChanged as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"message": str(exc), "preview": _certificate_dict(exc.preview)},
+            ) from exc
+        return _certificate_dict(cert)
 
     # --- wrap: govern an upstream memory service over HTTP ----------------- #
     # Only mounted when ATTESTARI_WRAP_UPSTREAM points somewhere. This is how a
@@ -331,7 +354,6 @@ def create_app(memory: Memory | None = None) -> FastAPI:
             can't mistake it for success by reading the status code alone.
             """
             receipt = governed.forget(subject_id, requested_by=requested_by, dry_run=dry_run)
-            cert = receipt.certificate
             body = {
                 "complete": receipt.complete,
                 "downstream": {
@@ -340,18 +362,7 @@ def create_app(memory: Memory | None = None) -> FastAPI:
                     "verified": receipt.downstream_verified,
                     "error": receipt.downstream_error,
                 },
-                "certificate": {
-                    "certificate_id": cert.certificate_id,
-                    "subject_id": cert.subject_id,
-                    "requested_by": cert.requested_by,
-                    "episodes_deleted": cert.episodes_deleted,
-                    "facts_deleted": cert.facts_deleted,
-                    "manifest_hash": cert.manifest_hash,
-                    "issued_at": _iso(cert.issued_at),
-                    "signature": cert.signature,
-                    "algorithm": cert.algorithm,
-                    "dry_run": cert.dry_run,
-                },
+                "certificate": _certificate_dict(receipt.certificate),
             }
             if not receipt.complete and not dry_run:
                 raise HTTPException(status_code=409, detail=body)

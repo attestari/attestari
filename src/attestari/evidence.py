@@ -4,8 +4,9 @@
 time — it does not trust any previously exported artifact. The bundle contains
 the audit-chain verification result (head hash included), an erasure register
 (every `subject_forgotten` on record, each re-checked against the current
-projection), and the signed deletion certificates where the storage tier
-persists them. `render_markdown()` turns the same bundle into a transcript a
+projection, the keyring and the log as stored), and the deletion certificates
+where the storage tier persists them, with their signatures re-checked when the
+KEK is available. `render_markdown()` turns the same bundle into a transcript a
 DPO or auditor can read — including the commands to reproduce every claim
 independently, which is the point: this is evidence because it can be
 re-derived, not because we exported it.
@@ -13,23 +14,44 @@ re-derived, not because we exported it.
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timezone
 from typing import Any
 
 from . import __version__
+from ._erasure import ErasureCheck, check_erasures
+from .crypto import CERT_ALGORITHM, certificate_payload
 from .events import SubjectForgotten
+from .records import DeletionCertificate
 
 
 def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat()
 
 
+def _signature_valid(memory, cert: DeletionCertificate) -> bool | None:
+    """Does the certificate's signature hold? None when there is nothing to
+    check: it was issued unsigned, or this process has no KEK."""
+    cipher = getattr(memory.store, "cipher", None)
+    if cert.signature is None or cipher is None or not cipher.enabled:
+        return None
+    if cert.algorithm != CERT_ALGORITHM:
+        return False
+    try:
+        signature = base64.b64decode(cert.signature)
+    except ValueError:
+        return False
+    return cipher.verify_signature(certificate_payload(cert), signature)
+
+
 def build_evidence(memory, *, deep: bool = False) -> dict[str, Any]:
     """Assemble the bundle as a JSON-serialisable dict.
 
-    `ok` is the auditor's one-glance answer: the chain holds *and* every
-    recorded erasure is complete (no live facts remain for a forgotten
-    subject). Anything less is reported, not smoothed over.
+    `ok` is the auditor's one-glance answer: the chain holds, every recorded
+    erasure is complete (no live facts remain for a forgotten subject, and
+    their data key is gone), and no certificate's signature fails. Anything
+    less is reported, not smoothed over. An erasure that was only logical
+    passes, and says so in its `method`.
     """
     report = memory.verify_audit(deep=deep)
 
@@ -39,19 +61,22 @@ def build_evidence(memory, *, deep: bool = False) -> dict[str, Any]:
     for event in memory.store.events():
         if isinstance(event, SubjectForgotten):
             forgets[event.subject_id] = event
-    erasures = []
-    for event in forgets.values():
-        live = memory.timeline(subject_id=event.subject_id)
+    checks = check_erasures(memory, forgets)
+    erasures: list[dict[str, Any]] = []
+    for event in sorted(forgets.values(), key=lambda ev: ev.recorded_at):
+        check = checks[event.subject_id]
         erasures.append(
             {
                 "subject_id": event.subject_id,
                 "requested_by": event.requested_by,
                 "recorded_at": _iso(event.recorded_at),
-                "erased": not live,
-                "live_facts": len(live),
+                "erased": check.complete,
+                "live_facts": check.live_facts,
+                "method": check.method,
+                "key_destroyed": check.key_destroyed,
+                "messages_in_clear": check.messages_in_clear,
             }
         )
-    erasures.sort(key=lambda row: row["recorded_at"])
 
     # Signed certificates, where the tier persists them (Postgres). SQLite and
     # in-memory tiers hand the certificate to the caller at forget() time and
@@ -73,6 +98,7 @@ def build_evidence(memory, *, deep: bool = False) -> dict[str, Any]:
                     "issued_at": _iso(cert.issued_at),
                     "signature": cert.signature,
                     "algorithm": cert.algorithm,
+                    "signature_valid": _signature_valid(memory, cert),
                 }
             )
 
@@ -89,7 +115,9 @@ def build_evidence(memory, *, deep: bool = False) -> dict[str, Any]:
         },
         "erasures": erasures,
         "certificates": certificates,
-        "ok": report.ok and all(row["erased"] for row in erasures),
+        "ok": report.ok
+        and all(row["erased"] for row in erasures)
+        and all(cert["signature_valid"] is not False for cert in certificates or ()),
     }
 
 
@@ -115,9 +143,10 @@ def render_markdown(bundle: dict[str, Any]) -> str:
         f"- Entries: {v['entries']}",
         f"- Head hash: `{v['head']}`",
         "",
-        "The head hash commits to the entire event history; record it externally",
-        "(ticket, email, timestamping service) and any later rewrite of history is",
-        "detectable by comparing heads.",
+        "The head hash commits to the entire event history. Record it externally",
+        "(ticket, email, timestamping service). It changes with every write, so later",
+        "check that it is still part of the history: `attestari verify --head <hash>`",
+        "fails if anything before it was rewritten.",
         "",
         "## 2. Erasure register",
         "",
@@ -128,14 +157,22 @@ def render_markdown(bundle: dict[str, Any]) -> str:
             "|---|---|---|---|",
         ]
         for row in bundle["erasures"]:
-            status = (
-                "erased — no live data"
-                if row["erased"]
-                else f"**INCOMPLETE — {row['live_facts']} live fact(s)**"
-            )
+            status = ErasureCheck(
+                row["live_facts"], row["method"], row["key_destroyed"], row["messages_in_clear"]
+            ).describe()
+            if not row["erased"]:
+                status = f"**{status}**"
             lines.append(
                 f"| `{row['subject_id']}` | {row['requested_by']} | {row['recorded_at']} | {status} |"
             )
+        if any(row["method"] == "logical" for row in bundle["erasures"]):
+            lines += [
+                "",
+                "A *logical* erasure drops the subject from every read, but messages recorded",
+                "while no KEK was set are still readable by anyone with access to the storage",
+                "or a backup of it. It is not cryptographic erasure, and its certificate is",
+                "unsigned.",
+            ]
     else:
         lines.append("No erasure requests on record.")
     lines += ["", "## 3. Deletion certificates", ""]
@@ -153,7 +190,14 @@ def render_markdown(bundle: dict[str, Any]) -> str:
             "|---|---|---|---|---|---|",
         ]
         for cert in bundle["certificates"]:
-            signed = cert["algorithm"] if cert["signature"] else "unsigned"
+            if not cert["signature"]:
+                signed = "unsigned"
+            elif cert["signature_valid"] is None:
+                signed = f"{cert['algorithm']}, not checked (needs the KEK)"
+            elif cert["signature_valid"]:
+                signed = f"{cert['algorithm']}, valid"
+            else:
+                signed = "**INVALID — altered, or signed under another KEK**"
             lines.append(
                 f"| `{cert['certificate_id'][:8]}…` | `{cert['subject_id']}` "
                 f"| {cert['episodes_deleted']} | {cert['facts_deleted']} "
@@ -164,15 +208,19 @@ def render_markdown(bundle: dict[str, Any]) -> str:
         "## Reproduce this yourself",
         "",
         "```bash",
-        "pip install attestari",
-        "attestari verify --deep          # re-check the chain, re-hash content",
+        'pip install "attestari[crypto,postgres]"',
+        "attestari verify                 # re-check the chain",
+        "attestari verify --head <hash>   # is a head recorded earlier still part of it?",
         "attestari verify --user <id>     # re-check one subject's erasure",
+        "attestari verify --deep          # also re-hash every stored message and fact",
         "attestari evidence --deep        # regenerate this bundle",
         "```",
         "",
-        "Point `ATTESTARI_DATABASE_URL` at the deployment's Postgres (or run beside",
-        "its SQLite file) — verification needs only read access and no cooperation",
-        "from the operator. That independence is the guarantee.",
+        "Point `ATTESTARI_DATABASE_URL` at the deployment's Postgres, or",
+        "`ATTESTARI_SQLITE_PATH` at its SQLite file. The ledger is opened read-only, and",
+        "read access is enough for the chain, a recorded head and an erasure. `--deep` and",
+        "certificate signatures also need the deployment's `ATTESTARI_KEK` when the ledger",
+        "is encrypted, because the content is checked against keyed hashes.",
         "",
     ]
     return "\n".join(lines)

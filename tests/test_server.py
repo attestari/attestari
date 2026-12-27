@@ -148,3 +148,26 @@ def test_a_missing_kek_is_a_503_that_says_so(tmp_path, monkeypatch) -> None:
     r = client.post("/v1/add", json={"text": "I live in Rome.", "subject_id": "u1"})
     assert r.status_code == 503
     assert "ATTESTARI_KEK is not set" in r.json()["detail"]
+
+
+def test_forget_erases_only_the_manifest_that_was_previewed() -> None:
+    client = _client()
+    client.post("/v1/add", json={"text": "I live in Berlin.", "subject_id": "u1"})
+    preview = client.post("/v1/forget/u1", params={"dry_run": True}).json()
+    client.post("/v1/add", json={"text": "I work at Acme.", "subject_id": "u1"})
+
+    confirm = {"expected_manifest": preview["manifest_hash"]}
+    refused = client.post("/v1/forget/u1", params=confirm)
+    assert refused.status_code == 409
+    current = refused.json()["detail"]["preview"]
+    assert (current["dry_run"], current["facts_deleted"]) == (True, 2)
+    assert len(client.get("/v1/timeline", params={"subject_id": "u1"}).json()["edges"]) == 2
+
+    confirm = {"expected_manifest": current["manifest_hash"]}
+    cert = client.post("/v1/forget/u1", params=confirm).json()
+    assert (cert["dry_run"], cert["facts_deleted"]) == (False, 2)
+
+
+def test_an_empty_subject_id_is_a_422() -> None:
+    r = _client().post("/v1/add", json={"text": "I live in Berlin.", "subject_id": ""})
+    assert r.status_code == 422

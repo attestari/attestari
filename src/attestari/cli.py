@@ -26,6 +26,7 @@ import sys
 import warnings
 from pathlib import Path
 
+from ._erasure import check_erasures
 from .audit import GENESIS
 from .crypto import EncryptionKeyError
 from .store_sqlite import DEFAULT_PATH, SQLiteEventStore
@@ -85,12 +86,10 @@ def _cmd_verify(mem, *, user: str | None, deep: bool, head: str | None = None) -
     # A subject's erasure claim is only trustworthy on an intact chain, so we
     # always report the chain first, then the per-subject check on top of it.
     if user is not None:
-        live = mem.timeline(subject_id=user)
-        if mem.is_forgotten(user) and not live:
-            print(f"subject {user!r} -> erased (forget on record; no live data remains)")
-        elif mem.is_forgotten(user):
-            print(f"subject {user!r} -> INCOMPLETE — forget on record but {len(live)} live fact(s) remain")
-            ok = False
+        if mem.is_forgotten(user):
+            check = check_erasures(mem, [user])[user]
+            print(f"subject {user!r} -> {check.describe()} (forget on record)")
+            ok = ok and check.complete
         else:
             print(f"subject {user!r} -> NOT erased — no forget on record for this subject")
             ok = False
@@ -115,6 +114,10 @@ def _cmd_evidence(mem, *, out: str, deep: bool) -> int:
     print(f"  erasures -> {erased}/{len(bundle['erasures'])} complete")
     if not bundle["ok"]:
         print("  RESULT: FAIL — see EVIDENCE.md for the failing check(s)")
+    logical = sum(1 for row in bundle["erasures"] if row["method"] == "logical")
+    if logical:
+        print(f"  note -> {logical} erasure(s) are logical only: no KEK was set when the "
+              "messages were recorded")
     return 0 if bundle["ok"] else 1
 
 

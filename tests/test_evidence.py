@@ -8,13 +8,20 @@ surface as a FAIL.
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import json
+import os
 
-from attestari import Memory
+import pytest
+
+from attestari import EnvelopeCipher, InMemoryEventStore, Memory, generate_kek
 from attestari.cli import main
 from attestari.events import FactAsserted
 from attestari.evidence import build_evidence, render_markdown
+
+DSN = os.environ.get("ATTESTARI_DATABASE_URL")
+KEK = generate_kek()
 
 
 def _tamper(mem: Memory) -> None:
@@ -121,3 +128,90 @@ def test_cli_exits_non_zero_when_a_claim_fails(tmp_path) -> None:
     rc = main(["evidence", "--deep", "--out", str(tmp_path)], memory=mem)
     assert rc == 1
     assert (tmp_path / "EVIDENCE.md").exists()
+
+
+# --- what the register claims about each erasure ----------------------------- #
+
+
+def _encrypted(kek: str = KEK) -> Memory:
+    pytest.importorskip("cryptography")
+    return Memory(store=InMemoryEventStore(EnvelopeCipher(base64.b64decode(kek))))
+
+
+def test_an_erasure_says_whether_it_was_cryptographic_or_logical() -> None:
+    shredded = _encrypted()
+    shredded.add("I live in Delhi.", subject_id="u1")
+    shredded.forget("u1")
+    shredded.forget("never-seen")
+    rows = {r["subject_id"]: r for r in build_evidence(shredded, deep=True)["erasures"]}
+    assert rows["u1"]["method"] == "cryptographic"
+    assert rows["u1"]["key_destroyed"] is True
+    assert rows["never-seen"]["method"] == "empty"
+
+    plain = _seed()
+    plain.forget("u1")
+    bundle = build_evidence(plain, deep=True)
+    assert bundle["ok"] is True
+    assert bundle["erasures"][0]["method"] == "logical"
+    assert bundle["erasures"][0]["messages_in_clear"] == 1
+    md = render_markdown(bundle)
+    assert "1 message(s) still in the log as plain text" in md
+    assert "not cryptographic erasure" in md
+
+
+def test_a_restored_key_undoes_the_erasure_and_fails_the_bundle(capsys) -> None:
+    """Restoring only the keyring from a backup leaves the forget on record and
+    every read empty, but the ciphertext can be opened again."""
+    mem = _encrypted()
+    mem.add("I live in Delhi.", subject_id="u1")
+    key = mem.store._keyring.get("u1")
+    mem.forget("u1")
+    assert main(["verify", "--user", "u1"], memory=mem) == 0
+
+    mem.store._keyring.put("u1", key)
+    bundle = build_evidence(mem)
+    assert bundle["ok"] is False
+    assert bundle["erasures"][0]["erased"] is False
+    assert "data key is still in the keyring" in render_markdown(bundle)
+    assert main(["verify", "--user", "u1"], memory=mem) == 1
+    assert "INCOMPLETE" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(not DSN, reason="set ATTESTARI_DATABASE_URL to run Postgres tests")
+def test_postgres_certificates_have_their_signatures_checked(monkeypatch) -> None:
+    pytest.importorskip("cryptography")
+    from attestari import PostgresEventStore
+
+    PostgresEventStore(DSN).truncate()
+    monkeypatch.setenv("ATTESTARI_KEK", KEK)
+    mem = Memory.postgres(DSN)
+    mem.add("I live in Delhi.", subject_id="u1")
+    mem.forget("u1", requested_by="dpo@example.com")
+    bundle = build_evidence(mem, deep=True)
+    assert bundle["ok"] is True
+    assert bundle["certificates"][0]["signature_valid"] is True
+    assert "hmac-sha256-kek-v1, valid" in render_markdown(bundle)
+
+    # Someone changes who asked for it, straight in the database.
+    mem.store._conn.execute("UPDATE deletion_certificate SET requested_by = 'someone else'")
+    bundle = build_evidence(mem, deep=True)
+    assert bundle["ok"] is False
+    assert bundle["certificates"][0]["signature_valid"] is False
+    assert "INVALID" in render_markdown(bundle)
+
+    # An auditor without the KEK can't check it, which is said rather than passed.
+    monkeypatch.delenv("ATTESTARI_KEK")
+    bundle = build_evidence(Memory.postgres(DSN))
+    assert bundle["certificates"][0]["signature_valid"] is None
+    assert "not checked (needs the KEK)" in render_markdown(bundle)
+    assert bundle["erasures"][0]["method"] == "cryptographic"
+
+
+@pytest.mark.parametrize("subject_id", ["", None, 7])
+def test_forget_needs_a_subject_id(subject_id) -> None:
+    mem = _encrypted()
+    with pytest.raises(ValueError, match="non-empty string"):
+        mem.forget(subject_id)
+    with pytest.raises(ValueError, match="non-empty string"):
+        mem.add("I live in Delhi.", subject_id="")
+    assert mem.verify_audit().entries == 0

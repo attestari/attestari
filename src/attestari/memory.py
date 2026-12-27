@@ -46,6 +46,13 @@ def _coerce_dt(value: datetime | str | None) -> datetime | None:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
 
 
+def _check_subject_id(subject_id: object) -> None:
+    # An empty id has no key of its own, so its content would be stored in the
+    # clear and its erasure certified all the same.
+    if not isinstance(subject_id, str) or not subject_id:
+        raise ValueError(f"subject_id must be a non-empty string, got {subject_id!r}")
+
+
 class ManifestChanged(Exception):
     """`forget(expected_manifest=...)` refused: the subject's records are no
     longer the ones that were previewed, so nothing was erased. `preview` is
@@ -139,6 +146,8 @@ class Memory:
         erased `subject_id`. If a forget lands while this call is extracting,
         it erases the episode this call already wrote, and the facts are
         refused with the same error."""
+        if subject_id is not None:
+            _check_subject_id(subject_id)
         scope = Scope(subject_id=subject_id, agent_id=agent_id, session_id=session_id, org_id=org_id)
         vfrom = _coerce_dt(valid_from) or utcnow()
 
@@ -366,6 +375,7 @@ class Memory:
         the subject's records are still exactly the previewed ones; otherwise
         `ManifestChanged` is raised and nothing is destroyed, so a confirmed
         erasure covers what was reviewed, no more and no less."""
+        _check_subject_id(subject_id)
         # Under the write lock, a concurrent add() for this subject lands either
         # before the manifest is counted or after the tombstone, never between
         # them. A dry run only reads, so it doesn't take the lock.
