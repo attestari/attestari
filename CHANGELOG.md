@@ -3,7 +3,7 @@
 What changed in the `attestari` package, newest first. Releases up to 0.0.8 are
 described on [GitHub](https://github.com/attestari/attestari/releases).
 
-## Unreleased
+## 0.0.9 — 2026-12-27
 
 ### When upgrading
 
