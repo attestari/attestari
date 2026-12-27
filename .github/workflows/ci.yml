@@ -4,12 +4,51 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,postgres,server,crypto,anthropic]"
+
+      - name: ruff
+        run: ruff check .
+
+      - name: mypy
+        run: mypy
+
+      - name: TypeScript client
+        working-directory: clients/ts
+        run: |
+          npm ci
+          npm run typecheck
+
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+        postgres: ["pg16"]
+        include:
+          - python: "3.12"
+            postgres: "pg17"
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: pgvector/pgvector:${{ matrix.postgres }}
         env:
           POSTGRES_USER: attestari
           POSTGRES_PASSWORD: attestari
@@ -25,20 +64,21 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
 
       # The de-risking spike runs with zero dependencies and asserts the full
       # ingest -> recall -> bi-temporal -> forget loop.
       - name: Spike (zero-dependency loop)
         run: python examples/spike.py
 
-      - name: Apply Postgres schema
-        run: psql "$ATTESTARI_DATABASE_URL" -f src/attestari/db/schema.sql
-
-      - name: Install (dev + postgres + server)
+      # Every extra a test needs: without anthropic, its retry tests skip.
+      - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,postgres,server,crypto]"
+          pip install -e ".[dev,postgres,server,crypto,anthropic]"
+
+      - name: Apply Postgres schema
+        run: python -m attestari.initdb
 
       - name: Tests (in-memory + postgres + server)
         run: python -m pytest -q
@@ -56,3 +96,36 @@ jobs:
 
       - name: Audit & forget demo (audit -> trace -> forget -> prove)
         run: python examples/audit_and_forget_demo.py
+
+  # What people install is the wheel, not this checkout.
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Build
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      # From a copy: beside src/, the example would import the checkout.
+      - name: The core runs with nothing else installed
+        run: |
+          python -m venv "$RUNNER_TEMP/core"
+          "$RUNNER_TEMP/core/bin/pip" install -q dist/*.whl
+          cp examples/spike.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          core/bin/python spike.py
+          core/bin/python -c "from attestari import Memory; Memory.local('ledger.db').add('I live in Berlin.', subject_id='u1')"
+          ATTESTARI_SQLITE_PATH=ledger.db core/bin/attestari verify --deep
+
+      - name: The extras install from the wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/full"
+          wheel=$(ls "$PWD"/dist/*.whl)
+          "$RUNNER_TEMP/full/bin/pip" install -q "${wheel}[server,postgres,crypto]"
+          cd "$RUNNER_TEMP"
+          full/bin/python -c "import attestari.mcp, attestari.server, attestari.store_postgres"
