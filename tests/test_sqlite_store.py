@@ -287,3 +287,54 @@ def test_entry_points_default_to_durable_local(
         assert isinstance(mem.store, SQLiteEventStore)
         assert mem.store.path == tmp_path / "mcp.db"
         mem.store.close()
+
+
+def _files_holding(folder: Path, secret: bytes) -> list[str]:
+    return [p.name for p in sorted(folder.iterdir()) if secret in p.read_bytes()]
+
+
+def test_a_shredded_key_is_gone_from_the_file_and_its_wal(tmp_path: Path) -> None:
+    """With the KEK, a leftover copy of the wrapped key would open the erased
+    person's ciphertext again."""
+    path = tmp_path / "log.db"
+    mem = Memory(store=_crypto_store(path))
+    mem.add("I live in Berlin.", subject_id="u1")
+    mem.add("I live in Rome.", subject_id="u2")
+    gone = mem.store._keys.keyring.get("u1")
+    kept = mem.store._keys.keyring.get("u2")
+    assert _files_holding(tmp_path, gone)
+
+    mem.forget("u1")
+    assert _files_holding(tmp_path, gone) == []
+    assert _files_holding(tmp_path, kept)
+    mem.store.close()
+    assert _files_holding(tmp_path, gone) == []
+
+
+def test_a_reader_holding_a_snapshot_only_delays_the_scrub(tmp_path: Path) -> None:
+    path = tmp_path / "log.db"
+    mem = Memory(store=_crypto_store(path))
+    mem.add("I live in Berlin.", subject_id="u1")
+    gone = mem.store._keys.keyring.get("u1")
+    mem.store._conn.execute("PRAGMA busy_timeout=50")
+
+    reader = sqlite3.connect(path, isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT count(*) FROM event").fetchone()
+    mem.forget("u1")  # commits, though the old pages can't be dropped yet
+    assert mem.is_forgotten("u1")
+    reader.execute("COMMIT")
+    reader.close()
+
+    mem.add("I live in Rome.", subject_id="u2")
+    assert _files_holding(tmp_path, gone) == []
+
+
+def test_a_rolled_back_shred_keeps_the_key(tmp_path: Path) -> None:
+    mem = Memory(store=_crypto_store(tmp_path / "log.db"))
+    mem.add("I live in Berlin.", subject_id="u1")
+    with pytest.raises(RuntimeError, match="stop"):
+        with mem.store.write_lock():
+            mem.store.shred_subject("u1")
+            raise RuntimeError("stop")
+    assert mem.answer("where do they live", subject_id="u1") == "Berlin"

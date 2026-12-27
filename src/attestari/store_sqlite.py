@@ -151,6 +151,10 @@ class SQLiteEventStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=FULL")  # a committed append survives a crash
         self._conn.execute("PRAGMA busy_timeout=5000")
+        # A deleted row's bytes otherwise stay in the file until something
+        # overwrites them, and a shredded key must not (see _scrub_wal).
+        self._conn.execute("PRAGMA secure_delete=ON")
+        self._scrub_due = False
         self._conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS event (
@@ -189,8 +193,19 @@ class SQLiteEventStore:
     # --- crypto-shred key management ------------------------------------ #
 
     def shred_subject(self, subject_id: str) -> None:
-        """Destroy the subject's DEK — their ciphertext becomes unrecoverable."""
-        self._keys.shred(subject_id)
+        """Destroy the subject's DEK — their ciphertext becomes unrecoverable.
+        No copy of the wrapped key is left in the database file or its WAL."""
+        with self.write_lock():
+            self._keys.shred(subject_id)
+            self._scrub_due = True
+
+    def _scrub_wal(self) -> None:
+        """Empty the write-ahead log once a shred has committed. Its older pages
+        still hold the key, and so does the main file until they are copied
+        back. If another connection is mid-read this can't finish; it is tried
+        again after the next write, and on close."""
+        busy = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+        self._scrub_due = bool(busy)
 
     def commit_keys(self) -> dict[str, bytes]:
         """Commitment keys of the subjects whose DEK is intact (deep verify)."""
@@ -256,11 +271,14 @@ class SQLiteEventStore:
                 yield
             except BaseException:
                 self._conn.execute("ROLLBACK")
+                self._scrub_due = False
                 raise
             else:
                 self._conn.execute("COMMIT")
             finally:
                 self._write_depth = 0
+            if self._scrub_due:
+                self._scrub_wal()
 
     def _is_forgotten(self, subject_id: str) -> bool:
         # instr() narrows the tombstones to those containing the id as _encode
@@ -364,7 +382,10 @@ class SQLiteEventStore:
     # --- helpers -------------------------------------------------------- #
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            if self._scrub_due:
+                self._scrub_wal()
+            self._conn.close()
 
     def __len__(self) -> int:
         with self._lock:
