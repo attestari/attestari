@@ -96,3 +96,7 @@ def test_tool_search_reports_malformed_as_of() -> None:
     mem = Memory()
     out = tool_search(mem, "where", as_of="not-a-date")
     assert "error" in out and "as_of" in out["error"]
+
+
+def test_tool_search_reports_a_bad_limit() -> None:
+    assert "limit" in tool_search(Memory(), "anything", limit=0)["error"]

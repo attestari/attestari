@@ -409,15 +409,15 @@ class KeyManager:
         if isinstance(event, EpisodeIngested) and event.scope.subject_id:
             dek = self.dek_for(event.scope.subject_id)
             content_hash = keyed_commitment(commitment_key(dek), event.payload)
-            committed = dataclasses.replace(event, content_hash=content_hash)
-            stored = dataclasses.replace(committed, payload=self.cipher.encrypt(dek, event.payload))
-            return committed, stored
+            episode = dataclasses.replace(event, content_hash=content_hash)
+            return episode, dataclasses.replace(
+                episode, payload=self.cipher.encrypt(dek, event.payload)
+            )
         if isinstance(event, FactAsserted) and event.scope.subject_id:
             dek = self.dek_for(event.scope.subject_id)
             object_hash = keyed_commitment(commitment_key(dek), event.object)
-            committed = dataclasses.replace(event, object_hash=object_hash)
-            stored = dataclasses.replace(committed, object=self.cipher.encrypt(dek, event.object))
-            return committed, stored
+            fact = dataclasses.replace(event, object_hash=object_hash)
+            return fact, dataclasses.replace(fact, object=self.cipher.encrypt(dek, event.object))
         return event, event
 
     def erased_refs(self, stored: list[Event]) -> set[str]:

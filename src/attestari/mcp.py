@@ -91,6 +91,8 @@ def tool_search(
             datetime.fromisoformat(as_of)
         except ValueError:
             return {"error": f"as_of must be an ISO date/datetime (e.g. 2026-01-01), got {as_of!r}"}
+    if limit < 1:
+        return {"error": f"limit must be 1 or more, got {limit}"}
     results = mem.search(query, subject_id=subject_id, as_of=as_of, limit=limit)
     return {
         "results": [

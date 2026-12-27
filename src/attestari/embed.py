@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import warnings
 from typing import Protocol, runtime_checkable
 
 _TOKEN = re.compile(r"[a-z0-9]+")
@@ -95,5 +96,13 @@ def default_embedder() -> Embedder:
     """
     try:
         return SentenceTransformerEmbedder()
-    except Exception:
+    except ImportError:
+        return HashEmbedder()  # the extra isn't installed
+    except Exception as exc:  # installed, but the model didn't load (offline, say)
+        warnings.warn(
+            "the embedding model could not be loaded, so search falls back to keyword-level "
+            f"HashEmbedder vectors: {type(exc).__name__}: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         return HashEmbedder()

@@ -15,10 +15,11 @@ import os
 import threading
 import uuid
 from datetime import datetime, timezone
+from typing import Any
 
 from .audit import AuditReport, verify, verify_entries
 from .backend import InMemoryProjectionBackend, ProjectionBackend
-from .crypto import EncryptionKeyError, sign_certificate
+from .crypto import EncryptionKeyError, EnvelopeCipher, NullCipher, sign_certificate
 from .embed import Embedder, HashEmbedder
 from .events import (
     EntityMerged,
@@ -32,7 +33,7 @@ from .events import (
 )
 from .extract import DeterministicExtractor, Extractor
 from .predicates import PredicateRegistry, default_registry
-from .projection import Edge
+from .projection import Edge, Projection
 from .resolver import EntityResolver, LexicalEntityResolver, ResolutionResult
 from .records import DeletionCertificate, Provenance
 from .retrieve import SearchResult
@@ -96,16 +97,27 @@ class Memory:
         *,
         extractor: Extractor | None = None,
         embedder: Embedder | None = None,
+        predicates: PredicateRegistry | None = None,
+        resolver: EntityResolver | None = None,
+        cipher: NullCipher | EnvelopeCipher | None = None,
     ) -> "Memory":
         """Durable engine with **zero infrastructure**: events in one local
         SQLite file (default `~/.attestari/attestari.db`), stdlib only — no server,
         no container. Memory survives restarts; all guarantees (audit chain,
         crypto-shred with `ATTESTARI_KEK`, deep verification) hold. One process at
-        a time — for a concurrent production service use `Memory.postgres()`."""
+        a time — for a concurrent production service use `Memory.postgres()`.
+
+        `cipher` encrypts this ledger under a KEK of its own instead of
+        `ATTESTARI_KEK`: pass `EnvelopeCipher(kek)` with the raw key bytes."""
         from .store_sqlite import SQLiteEventStore
 
-        store = SQLiteEventStore(path)
-        return cls(store=store, extractor=extractor, embedder=embedder)
+        return cls(
+            store=SQLiteEventStore(path, cipher),
+            extractor=extractor,
+            embedder=embedder,
+            predicates=predicates,
+            resolver=resolver,
+        )
 
     @classmethod
     def postgres(
@@ -114,15 +126,53 @@ class Memory:
         *,
         extractor: Extractor | None = None,
         embedder: Embedder | None = None,
+        predicates: PredicateRegistry | None = None,
+        resolver: EntityResolver | None = None,
+        cipher: NullCipher | EnvelopeCipher | None = None,
     ) -> "Memory":
         """Durable engine: Postgres event store + materialised pgvector/full-text
-        projections. Requires the `postgres` extra."""
+        projections. Requires the `postgres` extra.
+
+        `embedder` defaults to the keyword-level `HashEmbedder`, whatever is
+        installed. For semantic search pass `default_embedder()`, and pass the
+        same one in every process: they share the stored vectors.
+
+        `cipher` encrypts this ledger under a KEK of its own instead of
+        `ATTESTARI_KEK`: pass `EnvelopeCipher(kek)` with the raw key bytes.
+        Together with a schema per tenant (see `attestari.initdb`), it gives
+        each tenant a separate ledger and a separate key."""
         from .store_postgres import PostgresEventStore, PostgresProjectionBackend
 
         emb = embedder or HashEmbedder()
-        store = PostgresEventStore(dsn)
-        backend = PostgresProjectionBackend(store, emb)
-        return cls(store=store, extractor=extractor, embedder=emb, backend=backend)
+        store = PostgresEventStore(dsn, cipher)
+        try:
+            backend = PostgresProjectionBackend(store, emb)
+        except BaseException:
+            store.close()
+            raise
+        return cls(
+            store=store,
+            extractor=extractor,
+            embedder=emb,
+            backend=backend,
+            predicates=predicates,
+            resolver=resolver,
+        )
+
+    # --- lifecycle ------------------------------------------------------ #
+
+    def close(self) -> None:
+        """Release the store's file or connection. The engine can't be used
+        afterwards. A no-op in memory. `with Memory.local() as mem:` calls it."""
+        close = getattr(self.store, "close", None)
+        if callable(close):
+            close()
+
+    def __enter__(self) -> "Memory":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     # --- write path ----------------------------------------------------- #
 
@@ -267,13 +317,31 @@ class Memory:
         as_of: datetime | str | None = None,
         limit: int = 5,
     ) -> list[SearchResult]:
+        """The `limit` facts that best match `query`, best first: semantic
+        similarity blended with keyword overlap.
+
+        Searches the facts that hold now, or with `as_of` (an ISO date or a
+        datetime; UTC if it names no zone) those that were true then. Without a
+        `subject_id` it searches everyone's facts, so pass one whenever the
+        answer is for one person. There is no relevance floor: the best match
+        is returned however poor it is, so check `score` where that matters."""
+        if limit < 0:
+            raise ValueError(f"limit must be 0 or more, got {limit}")
         return self.backend.search(
             query, subject_id=subject_id, as_of=_coerce_dt(as_of), limit=limit
         )
 
-    def answer(self, query: str, **kwargs) -> str | None:
-        """Convenience: the object of the top-ranked fact (or None)."""
-        results = self.search(query, **kwargs)
+    def answer(
+        self,
+        query: str,
+        *,
+        subject_id: str | None = None,
+        as_of: datetime | str | None = None,
+        limit: int = 1,
+    ) -> str | None:
+        """Convenience: the object of the top-ranked fact, or None when there
+        are no facts to rank. See `search()`."""
+        results = self.search(query, subject_id=subject_id, as_of=as_of, limit=limit)
         return results[0].edge.object if results else None
 
     def timeline(self, *, subject: str | None = None, subject_id: str | None = None) -> list[Edge]:
@@ -467,12 +535,12 @@ class Memory:
 
     # --- internals ------------------------------------------------------ #
 
-    def _write_lock(self):
+    def _write_lock(self) -> contextlib.AbstractContextManager[Any]:
         """The store's write lock: appends inside it commit together, and no
         other writer appends in between. A store without one gets a lock that
         only covers this engine's threads."""
         lock = getattr(self.store, "write_lock", None)
         return lock() if callable(lock) else self._local_write_lock
 
-    def _project(self):
+    def _project(self) -> Projection:
         return self.backend.project()

@@ -27,6 +27,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from . import __version__
 from .crypto import EncryptionKeyError
 from .memory import ManifestChanged, Memory
 from .projection import Edge
@@ -167,7 +168,7 @@ def create_app(memory: Memory | None = None) -> FastAPI:
     mem = memory or _default_memory()
     app = FastAPI(
         title="Attestari",
-        version="0.0.1",
+        version=__version__,
         description=(
             "**The auditable memory layer for AI agents.** Every fact carries a "
             "receipt, the history is tamper-evident, and any subject's data can "

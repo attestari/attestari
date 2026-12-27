@@ -27,3 +27,14 @@ def test_default_embedder_prefers_real_when_available(monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(embed, "SentenceTransformerEmbedder", _Fake)
     assert isinstance(embed.default_embedder(), _Fake)
+
+
+def test_a_model_that_fails_to_load_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Falling back in silence would mix keyword-level vectors with real ones."""
+
+    def offline(*args: object, **kwargs: object) -> None:
+        raise OSError("couldn't reach the model hub")
+
+    monkeypatch.setattr(embed, "SentenceTransformerEmbedder", offline)
+    with pytest.warns(RuntimeWarning, match="could not be loaded.*model hub"):
+        assert isinstance(embed.default_embedder(), HashEmbedder)
