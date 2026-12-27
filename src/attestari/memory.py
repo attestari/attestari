@@ -29,6 +29,7 @@ from .events import (
     FactInvalidated,
     Scope,
     SubjectForgotten,
+    check_subject_id,
     utcnow,
 )
 from .extract import DeterministicExtractor, Extractor
@@ -45,13 +46,6 @@ def _coerce_dt(value: datetime | str | None) -> datetime | None:
         return None
     dt = datetime.fromisoformat(value) if isinstance(value, str) else value
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
-
-
-def _check_subject_id(subject_id: object) -> None:
-    # An empty id has no key of its own, so its content would be stored in the
-    # clear and its erasure certified all the same.
-    if not isinstance(subject_id, str) or not subject_id:
-        raise ValueError(f"subject_id must be a non-empty string, got {subject_id!r}")
 
 
 class ManifestChanged(Exception):
@@ -197,24 +191,11 @@ class Memory:
         it erases the episode this call already wrote, and the facts are
         refused with the same error."""
         if subject_id is not None:
-            _check_subject_id(subject_id)
+            check_subject_id(subject_id)
         scope = Scope(subject_id=subject_id, agent_id=agent_id, session_id=session_id, org_id=org_id)
         vfrom = _coerce_dt(valid_from) or utcnow()
 
-        # Canonical (hyphenated) UUID strings: Postgres UUID columns normalise
-        # to this form on read, so ids round-trip byte-identically — required
-        # for the audit digests (which commit ids) to re-derive exactly.
-        episode_id = str(uuid.uuid4())
-        # A store that encrypts replaces content_hash with a keyed commitment.
-        self.store.append(
-            EpisodeIngested(
-                episode_id=episode_id,
-                content_hash=hashlib.sha256(text.encode()).hexdigest(),
-                payload=text,
-                scope=scope,
-                source_ref=source_ref,
-            )
-        )
+        episode_id = self._record_episode(text, scope, source_ref)
 
         # Extraction can be slow (an LLM call), so it runs before the write
         # lock. Reading the live facts, deciding dedup and supersession, and
@@ -274,6 +255,24 @@ class Memory:
             # Inside the lock: a materialised projection commits with the facts.
             self.backend.on_write()
         return asserted
+
+    def _record_episode(self, text: str, scope: Scope, source_ref: str | None) -> str:
+        """Append a message to the log, extracting nothing from it."""
+        # Canonical (hyphenated) UUID strings: Postgres UUID columns normalise
+        # to this form on read, so ids round-trip byte-identically — required
+        # for the audit digests (which commit ids) to re-derive exactly.
+        episode_id = str(uuid.uuid4())
+        # A store that encrypts replaces content_hash with a keyed commitment.
+        self.store.append(
+            EpisodeIngested(
+                episode_id=episode_id,
+                content_hash=hashlib.sha256(text.encode()).hexdigest(),
+                payload=text,
+                scope=scope,
+                source_ref=source_ref,
+            )
+        )
+        return episode_id
 
     def merge_entities(self, canonical_id: str, alias_id: str, evidence: str = "manual") -> None:
         """Record that two surface forms are the same entity (entity resolution)."""
@@ -443,7 +442,7 @@ class Memory:
         the subject's records are still exactly the previewed ones; otherwise
         `ManifestChanged` is raised and nothing is destroyed, so a confirmed
         erasure covers what was reviewed, no more and no less."""
-        _check_subject_id(subject_id)
+        check_subject_id(subject_id)
         # Under the write lock, a concurrent add() for this subject lands either
         # before the manifest is counted or after the tombstone, never between
         # them. A dry run only reads, so it doesn't take the lock.

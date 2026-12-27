@@ -17,6 +17,7 @@ from attestari.wrap import (
     WRAP_AGENT_ID,
     Adapter,
     WrappedMemory,
+    _is_nonempty,
     mem0_adapter,
     wrap,
     zep_adapter,
@@ -335,3 +336,77 @@ class NotFoundError(Exception):
     """Stands in for `zep_cloud.NotFoundError`. Deliberately named to match:
     `_is_not_found` falls back to the class name when the real class can't be
     imported, and this exercises that path."""
+
+
+def _bookkeeping(ledger: Memory) -> list[str]:
+    return [
+        e.payload
+        for e in ledger.store.events()
+        if getattr(getattr(e, "scope", None), "agent_id", None) == WRAP_AGENT_ID
+    ]
+
+
+@pytest.mark.parametrize("step", ["delete_all", "get_all"])
+def test_what_the_store_said_stays_out_of_the_ledger(step: str) -> None:
+    """The record outlives the erasure and is never encrypted under the
+    subject's key, and an error can quote the very data being deleted."""
+    governed, client = _wrapped()
+    governed.add("I live in Delhi.", subject_id="u1")
+
+    def refuse(**kw: object) -> None:
+        raise RuntimeError("row 7 is locked: 'I live in Delhi.'")
+
+    setattr(client, step, refuse)
+    receipt = governed.forget("u1")
+
+    assert "I live in Delhi." in receipt.downstream_error  # the caller sees all of it
+    (record,) = _bookkeeping(governed.ledger)
+    assert "FAILED" in record and "RuntimeError" in record
+    assert "Delhi" not in record and "locked" not in record
+
+
+def test_no_facts_are_extracted_from_the_deletion_record() -> None:
+    """Extraction can be a paid model call, and one that fails here would stop
+    the erasure after the downstream half."""
+
+    class Extractor:
+        seen: list[str] = []
+
+        def extract(self, text: str, scope: object) -> list:
+            self.seen.append(text)
+            return []
+
+    ledger = Memory(extractor=Extractor())
+    governed = wrap(FakeClient(), ledger=ledger, adapter=mem0_adapter())
+    governed.add("I live in Delhi.", subject_id="u1")
+    assert governed.forget("u1").complete
+    assert Extractor.seen == ["I live in Delhi."]
+    assert len(_bookkeeping(ledger)) == 1
+
+
+@pytest.mark.parametrize("subject_id", ["", None])
+def test_a_blank_subject_never_reaches_the_stores_delete(subject_id) -> None:
+    """Some clients read a missing user as "delete everything"."""
+    governed, client = _wrapped()
+    governed.add("I live in Delhi.", subject_id="u1")
+    client.delete_all = lambda **kw: client.store.clear()
+    with pytest.raises(ValueError, match="non-empty string"):
+        governed.forget(subject_id)
+    assert client.store["u1"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "remains"),
+    [
+        ({"results": []}, False),
+        ({"results": None, "count": 0, "page": 1}, False),
+        ({"results": [], "relations": []}, False),
+        ({"results": [], "relations": [{"source": "u1"}]}, True),
+        ({"data": "I live in Delhi."}, True),
+        ({"unknown": 1}, True),
+        ([], False),
+        (None, False),
+    ],
+)
+def test_reading_a_store_back(answer: object, remains: bool) -> None:
+    assert _is_nonempty(answer) is remains

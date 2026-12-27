@@ -16,6 +16,13 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def check_subject_id(subject_id: object) -> None:
+    # An empty id has no key of its own, so its content would be stored in the
+    # clear and its erasure certified all the same.
+    if not isinstance(subject_id, str) or not subject_id:
+        raise ValueError(f"subject_id must be a non-empty string, got {subject_id!r}")
+
+
 @dataclass(frozen=True, slots=True)
 class Scope:
     """Who/what a piece of memory belongs to. `subject_id` is the data subject

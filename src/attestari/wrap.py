@@ -28,13 +28,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
+from .events import Scope, check_subject_id
 from .records import DeletionCertificate
 
 # The scope used for wrap's own bookkeeping episodes. It is deliberately *not*
 # the subject's scope: a record of "we asked the downstream store to delete
 # subject X" must survive X's erasure, and anything scoped to X is shredded by
 # it. Only the subject id and the call's outcome are recorded here — never the
-# subject's content.
+# subject's content, and so not the text of an error from the downstream store,
+# which can quote what it was asked to delete.
 WRAP_AGENT_ID = "_attestari_wrap"
 
 
@@ -252,6 +254,7 @@ class WrappedMemory:
         shredding first would leave us unable to say what should have been
         deleted. With `dry_run=True` nothing is touched in either store.
         """
+        check_subject_id(subject_id)  # before a blank id reaches the store's delete
         who = requested_by or self.requested_by
 
         if dry_run:
@@ -261,7 +264,9 @@ class WrappedMemory:
                 downstream_ok=False,
             )
 
-        called, ok, result, error = True, False, None, None
+        called, ok, result = True, False, None
+        error: str | None = None  # for the caller, in full
+        noted: str | None = None  # for the ledger, without the store's words
         verified: bool | None = None
         remaining: Any = None
         try:
@@ -269,6 +274,7 @@ class WrappedMemory:
             ok = True
         except Exception as exc:  # noqa: BLE001 - the failure is the evidence
             error = f"{type(exc).__name__}: {exc}"
+            noted = type(exc).__name__
 
         # Don't take the delete call's word for it. If the adapter can read the
         # subject back, do — a store that returns 200 and keeps the data is the
@@ -280,27 +286,30 @@ class WrappedMemory:
                 verified = not _is_nonempty(remaining)
                 if not verified:
                     ok = False
-                    error = (
+                    error = noted = (
                         "downstream reported success but data for the subject "
                         "remains after deletion"
                     )
             except Exception as exc:  # noqa: BLE001 - an unverifiable delete is not a verified one
                 verified = False
                 ok = False
-                error = f"post-delete verification failed — {type(exc).__name__}: {exc}"
+                noted = f"post-delete verification failed — {type(exc).__name__}"
+                error = f"{noted}: {exc}"
 
         # Record the downstream outcome *before* shredding, under wrap's own
         # scope so it survives the subject's erasure (see WRAP_AGENT_ID). This
         # is what makes "we asked, and here is what came back" auditable rather
-        # than merely asserted.
+        # than merely asserted. It is a record, not something the subject said,
+        # so no facts are extracted from it: an extractor that failed here
+        # would stop the erasure halfway.
         checked = {True: "verified empty", False: "VERIFICATION FAILED", None: "unverified"}[
             verified
         ]
-        self.ledger.add(
+        self.ledger._record_episode(
             f"downstream deletion for subject {subject_id}: "
             f"{'ok' if ok else 'FAILED'} ({checked})"
-            f"{'' if error is None else ' — ' + error}",
-            agent_id=WRAP_AGENT_ID,
+            f"{'' if noted is None else ' — ' + noted}",
+            Scope(agent_id=WRAP_AGENT_ID),
             source_ref=f"attestari-wrap:delete:{subject_id}",
         )
 
@@ -373,10 +382,17 @@ def _is_nonempty(result: Any) -> bool:
     if result is None:
         return False
     if isinstance(result, dict):
-        for key in ("results", "memories", "data", "items"):
-            if key in result:
-                return bool(result[key])
-        return bool(result)
+        listed = {"results", "memories", "data", "items"} & result.keys()
+        if not listed:
+            return bool(result)
+        # An envelope, perhaps with a count or a page number, which don't
+        # matter. Another collection does: Mem0 lists graph data in
+        # "relations", beside "results".
+        return any(
+            bool(value)
+            for key, value in result.items()
+            if key in listed or isinstance(value, (list, tuple, set, dict))
+        )
     if isinstance(result, (list, tuple, set)):
         return bool(result)
     return True
